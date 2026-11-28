@@ -58,6 +58,13 @@ def is_social_message(body):
     return SOCIAL_MESSAGE.fullmatch(body.strip()) is not None
 
 
+def volunteer_intent(body):
+    text = body.strip().rstrip("。！!")
+    if re.fullmatch(r"(?:(?:我)?(?:主动|报名)(?:主动)?|我(?:来|要|愿意)(?:主动)?)(?:顶班|补班)", text):
+        return "主动顶班"
+    return None
+
+
 WORK_AVAILABLE = r"(?:我)?\s*(?:还是)?(?:可以|能|照常|正常)(?:来)?上班"
 RETURN_NOW = re.compile(r"(?:我\s*)?(?:现在|已经)\s*" + WORK_AVAILABLE + r"了?")
 WITHDRAW_DIRECT = re.compile(

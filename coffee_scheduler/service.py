@@ -7,7 +7,7 @@ import parser as language
 from explanations import facts_for, local_explanation
 from rules import rule, weekly
 from schedule import coverage, current_window, label, roster
-from store import CHAT, TZ, connect, demo_time, dump, initialize, log, reset, rows, say, uid
+from store import CHAT, MANAGER_CHAT, TZ, connect, demo_time, dump, initialize, log, reset, rows, say, uid
 from workflow import act, binding, one, process_expired_offers, time_intent
 
 
@@ -46,8 +46,9 @@ class Agent:
                 event["data"] = json.loads(event["data"])
             return dict(people=people, roster=roster(db, display), coverage=coverage(db, display), cases=cases,
                         offers=rows(db, "SELECT * FROM offers ORDER BY rowid DESC"),
+                        volunteers=rows(db, "SELECT * FROM volunteers ORDER BY rowid"),
                         approvals=rows(db, "SELECT * FROM approvals ORDER BY rowid DESC"),
-                        messages=rows(db, "SELECT id,sender,sent,text,status,source,model FROM messages ORDER BY rowid"),
+                        messages=rows(db, "SELECT id,chat,sender,sent,text,status,source,model FROM messages ORDER BY rowid"),
                         calls=rows(db, "SELECT * FROM calls ORDER BY seq DESC"), audit=audits,
                         rules=rule(db), settings=self.settings.public(), clock=clock,
                         period=label(window["start"], window["end"]) if window else "后续暂无演示班次",
@@ -96,14 +97,18 @@ class Agent:
                 if not old or old["status"] != "待重试":
                     return {"status": old["status"] if old else "消息不存在"}
                 body, sender, bind = old["text"], old["sender"], json.loads(old["binding"])
+                chat = old["chat"]
                 bind.setdefault("clock", demo_time(db))
                 intent = None
             else:
                 sender, body = field(data, "sender_id", 50), field(data, "text", 2000)
-                if data.get("chat_id") != CHAT:
+                chat = data.get("chat_id")
+                if chat not in (CHAT, MANAGER_CHAT):
                     raise ValueError("未知模拟会话")
+                if (chat == MANAGER_CHAT) != (sender == "manager"):
+                    raise ValueError("请使用与发言身份对应的会话")
                 if old:
-                    if old["text"] != body or old["sender"] != sender:
+                    if old["text"] != body or old["sender"] != sender or old["chat"] != chat:
                         raise ValueError("该消息编号已被使用")
                     return {"status": old["status"]}
                 if sender != "manager" and not one(db, "SELECT id FROM employees WHERE id=?", (sender,)):
@@ -113,20 +118,28 @@ class Agent:
                         raise ValueError("消息含已配置的凭据，请移除后重发")
                 sent = demo_time(db)
                 bind = {**binding(db, sender), "clock": sent}
+                if chat == MANAGER_CHAT:
+                    bind["approvals"] = [a["id"] for a in rows(db, "SELECT id FROM approvals WHERE status='待审批'")]
                 intent = data.get("action")
                 if intent is not None:
-                    if intent not in ("申请请假", "确认请假", "接受邀约", "拒绝邀约", "询问班表"):
+                    if intent not in ("申请请假", "确认请假", "接受邀约", "拒绝邀约", "询问班表", "主动顶班"):
                         raise ValueError("未知快捷操作")
-                    if intent in ("接受邀约", "拒绝邀约", "确认请假"):
+                    if intent in ("接受邀约", "拒绝邀约", "确认请假", "主动顶班"):
                         target = field(data, "target", 100)
                 db.execute("INSERT INTO messages(id,chat,sender,sent,text,binding) VALUES(?,?,?,?,?,?)",
-                           (mid, CHAT, sender, sent, body, dump(bind)))
+                           (mid, chat, sender, sent, body, dump(bind)))
             attempt = uid()
             names = [employee["name"] for employee in rows(db, "SELECT name FROM employees")]
             social = not intent and language.is_social_message(body)
             context_intent = None
             if not intent and not social:
-                context_intent = language.withdrawal_intent(body, bind)
+                if chat == MANAGER_CHAT:
+                    context_intent = {
+                        "批准借调": "批准借调", "批准跨店借调": "批准借调",
+                        "驳回借调": "驳回借调", "驳回": "驳回借调",
+                    }.get(body.rstrip("。！!"))
+                else:
+                    context_intent = language.volunteer_intent(body) or language.withdrawal_intent(body, bind)
                 if not context_intent and language.is_date_reply(body, bind):
                     context_intent = "申请请假"
                 elif not context_intent and bind.get("question_kind") == "end" and language.end_time_reply(body):
@@ -197,10 +210,18 @@ class Agent:
             elif parsed["intent"] == "其他":
                 status, outcome = "已忽略", "非排班消息，未回复"
             else:
-                if explanation is None:
+                if chat == MANAGER_CHAT and parsed["intent"] in ("批准借调", "驳回借调"):
+                    approvals = bind.get("approvals", [])
+                    if len(approvals) == 1:
+                        self._review(db, approvals[0], parsed["intent"] == "批准借调", mid)
+                    else:
+                        say(db, "请点击对应缺口的借调审批按钮，当前没有唯一的待审批事项。", MANAGER_CHAT)
+                elif chat == MANAGER_CHAT and parsed["intent"] not in ("询问班表", language.EXPLAIN):
+                    say(db, "可查询班表、询问排班原因，或处理待审批的跨店借调。", MANAGER_CHAT)
+                elif explanation is None:
                     act(db, msg, parsed, target)
                 else:
-                    say(db, explanation)
+                    say(db, explanation, chat)
                 status = "已解析"
             db.execute("UPDATE messages SET status=? WHERE id=?", (status, mid))
             db.execute("INSERT INTO calls(message,source,model,ms,intent,result) VALUES(?,?,?,?,?,?)",
@@ -222,14 +243,21 @@ class Agent:
         if type(data.get("approve")) is not bool:
             raise ValueError("请明确选择批准或驳回")
         with connect(self.path, True) as db:
-            a = one(db, "SELECT * FROM approvals WHERE id=?", (field(data, "id", 100),))
-            if not a or a["status"] != "待审批":
-                return {"status": "审批已处理或不存在"}
-            status = "借调已批准，待落实" if data.get("approve") is True else "借调未批准，仍待补"
-            db.execute("UPDATE approvals SET status=? WHERE id=?", (status, a["id"]))
-            db.execute("UPDATE cases SET status=? WHERE id=?", (status, a["case_id"]))
-            log(db, a["case_id"], a["id"], "店长审批", dict(status=status, rule=rule(db)["version"]))
-            say(db, status + "。当前岗位仍有缺口。")
+            return self._review(db, field(data, "id", 100), data["approve"])
+
+    def _review(self, db, approval_id, approve, mid=None):
+        a = one(db, "SELECT * FROM approvals WHERE id=?", (approval_id,))
+        if not a or a["status"] != "待审批":
+            return {"status": "审批已处理或不存在"}
+        if mid is None:
+            mid = uid()
+            db.execute("INSERT INTO messages(id,chat,sender,sent,text,status) VALUES(?,?,?,?,?,'已解析')",
+                       (mid, MANAGER_CHAT, "manager", demo_time(db), "批准借调" if approve else "驳回借调"))
+        status = "借调已批准，待落实" if approve else "借调未批准，仍待补"
+        db.execute("UPDATE approvals SET status=? WHERE id=?", (status, a["id"]))
+        db.execute("UPDATE cases SET status=? WHERE id=?", (status, a["case_id"]))
+        log(db, a["case_id"], mid, "店长审批", dict(status=status, rule=rule(db)["version"]))
+        say(db, status + "。当前岗位仍有缺口。", MANAGER_CHAT)
         return {"status": status}
 
     def change_rules(self, data):

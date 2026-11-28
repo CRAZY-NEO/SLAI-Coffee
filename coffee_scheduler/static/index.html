@@ -13,9 +13,10 @@
     <button type="button" id="open-clock" disabled>设定时间</button>
   </div>
 </section></div>
-<div class="layout"><section class="panel chat"><div class="panel-head"><div class="groupicon" aria-hidden="true">群</div><div><h2>梧桐店工作群</h2><small id="mode">加载中…</small></div></div>
+<div class="layout"><section class="panel chat"><div class="panel-head"><div class="groupicon" id="chat-icon" aria-hidden="true">群</div><div><h2 id="chat-title">梧桐店工作群</h2><small id="mode">加载中…</small></div></div>
+<nav id="channels" aria-label="会话"><button type="button" data-chat="coffee-shanghai" class="on" aria-pressed="true">工作群</button><button type="button" data-chat="coffee-manager" aria-pressed="false">店长会话<span id="manager-pending" hidden> · 待审批</span></button></nav>
 <div id="feed" role="log" aria-label="群聊消息"></div>
-<div class="compose"><div class="identity"><label for="speaker">发言身份</label><select id="speaker"></select></div><div id="quick"></div>
+<div class="compose"><div class="identity"><label for="speaker" id="speaker-label">发言身份</label><select id="speaker"></select><strong id="manager-identity" hidden>发言身份 · 店长</strong></div><div id="quick"></div>
 <form id="composer"><textarea id="body" maxlength="2000" rows="2" aria-label="群消息" placeholder="输入群消息…"></textarea><button class="primary" type="submit">发送</button></form></div></section>
 <section class="panel desk"><div class="desk-head"><div class="store">店长工作台</div>
 <h2 id="period-kind">班次</h2><div class="sub" id="period-label"></div></div>
@@ -39,5 +40,5 @@
     <div class="foot"><button type="button" id="opening-preset">选用开班前 15 分钟</button><button class="primary" id="save-clock">推进到此时间</button></div>
   </form>
 </dialog>
-<dialog id="resetbox"><h2>重置演示数据？</h2><p>本机群消息、班表、变更单、规则和演示时钟将恢复到初始样例。当前模型配置会保留。</p><div class="foot"><button id="cancelreset">取消</button><button id="doreset" class="primary">确认重置</button></div></dialog>
+<dialog id="resetbox"><h2>重置演示数据？</h2><p>工作群和店长会话、顶班队列、班表、变更单、规则和演示时钟将恢复到初始样例。当前模型配置会保留。</p><div class="foot"><button id="cancelreset">取消</button><button id="doreset" class="primary">确认重置</button></div></dialog>
 <div id="notice" role="status" hidden></div></body></html>

@@ -14,7 +14,7 @@ import parser as language
 from app import server
 from rules import evaluate, quote
 from service import Agent
-from store import CHAT, CLOCK, END, LEAD, START, WEEK, connect, uid
+from store import CHAT, CLOCK, END, LEAD, MANAGER_CHAT, START, WEEK, connect, uid
 
 
 class Scheduling(unittest.TestCase):
@@ -25,7 +25,8 @@ class Scheduling(unittest.TestCase):
         self.app = Agent(self.path)
 
     def msg(self, sender, body, **extra):
-        return self.app.message(dict(message_id=uid(), sender_id=sender, chat_id=CHAT, text=body, **extra))
+        chat = MANAGER_CHAT if sender == "manager" else CHAT
+        return self.app.message(dict(message_id=uid(), sender_id=sender, chat_id=chat, text=body, **extra))
 
     def start(self, who="E01"):
         self.msg(who, "店长，我发烧了，明早来不了")

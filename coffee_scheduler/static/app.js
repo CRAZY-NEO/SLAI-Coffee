@@ -17,8 +17,11 @@ const minutesText = value => {
   return Math.floor(value / 60) + " 小时" + (value % 60 ? " " + (value % 60) + " 分钟" : "");
 };
 let state, tab = "shift", ticket = null, editVersion, configRevision = 0, refreshSeq = 0, timer, movingClock = false;
+const GROUP = "coffee-shanghai", MANAGER = "coffee-manager";
+let chat = GROUP;
+const drafts = {[GROUP]: "", [MANAGER]: ""};
 const nameOf = id => id === "manager" ? "店长" : id === "agent" ? "排班助手" : state.people.find(p => p.id === id)?.name || id;
-const speaker = () => $("speaker").value;
+const speaker = () => chat === MANAGER ? "manager" : $("speaker").value;
 const badge = (s, warn=false) => '<span class="tag'+(warn?' warn':'')+'">'+esc(s)+'</span>';
 const button = (label, action, id="", cls="mini") => '<button class="'+cls+'" data-action="'+esc(action)+'" data-id="'+esc(id)+'">'+esc(label)+'</button>';
 const table = (head, body) => '<div class="tablewrap"><table><thead><tr>'+head.map(c=>'<th>'+esc(c)+'</th>').join("")+'</tr></thead><tbody>'+body.map(row=>'<tr>'+row.map(c=>'<td>'+c+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>';
@@ -45,7 +48,7 @@ async function refresh(){
   if(seq!==refreshSeq || JSON.stringify(next)===JSON.stringify(state)) return;
   state=next;
   if(!$("speaker").options.length){
-    $("speaker").innerHTML=state.people.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>').join("")+'<option value="manager">店长</option>';
+    $("speaker").innerHTML=state.people.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>').join("");
     const lead=state.roster.find(item=>item.role==="持证资深咖啡师");
     if(lead) $("speaker").value=lead.employee;
   }
@@ -53,10 +56,24 @@ async function refresh(){
 }
 function render(){
   renderClock();
-  $("mode").textContent="模拟群聊 · "+state.settings.mode+(state.settings.model?" / "+state.settings.model:"");
+  const manager = chat === MANAGER;
+  $("chat-title").textContent = manager ? "店长会话" : "梧桐店工作群";
+  $("chat-icon").textContent = manager ? "店" : "群";
+  $("speaker").hidden = $("speaker-label").hidden = manager;
+  $("manager-identity").hidden = !manager;
+  $("manager-pending").hidden = !state.approvals.some(a=>a.status==="待审批");
+  $("body").placeholder = manager ? "例如：查询班表、批准借调…" : "输入群消息…";
+  $("body").setAttribute("aria-label", manager ? "店长消息" : "群消息");
+  $("feed").setAttribute("aria-label", manager ? "店长会话消息" : "群聊消息");
+  for(const control of document.querySelectorAll("[data-chat]")){
+    control.classList.toggle("on", control.dataset.chat === chat);
+    control.setAttribute("aria-pressed", String(control.dataset.chat === chat));
+  }
+  $("mode").textContent=(manager ? "模拟店长会话 · " : "模拟群聊 · ")+state.settings.mode+(state.settings.model?" / "+state.settings.model:"");
   const feed=$("feed"), nearEnd=feed.scrollHeight-feed.scrollTop-feed.clientHeight<65;
-  const welcome='<div class="msg"><span class="avatar bot">助</span><div><p class="meta">排班助手</p><div class="bubble">需要请假的同事，请在群里说明日期和时段。</div></div></div>';
-  feed.innerHTML=welcome+state.messages.map(m=>{
+  const welcomeText = manager ? "排班结果、成本工时分析和借调审批会发送到这里。" : "需要请假的同事，请在群里说明日期和时段。";
+  const welcome='<div class="msg"><span class="avatar bot">助</span><div><p class="meta">排班助手</p><div class="bubble">'+welcomeText+'</div></div></div>';
+  feed.innerHTML=welcome+state.messages.filter(m=>m.chat===chat).map(m=>{
     const name=nameOf(m.sender), bot=m.sender==="agent", mine=m.sender===speaker();
     const meta=bot?"":' · '+esc(m.source)+' · '+esc(m.status)+' · #'+short(m.id);
     const failure=m.status==="待重试"?state.calls.find(c=>c.message===m.id && c.result!=="旧响应已忽略"):null;
@@ -68,12 +85,25 @@ function render(){
   const offer=state.offers.find(o=>o.employee===me && o.status==="待回复");
   const pending=state.offers.find(o=>o.status==="待回复");
   let quick=button("查班表","询问班表")+button("解释排班","询问排班原因");
-  const eligible = state.roster.find(s=>s.employee===me && s.start>=state.clock.slice(0,16));
-  if(leave) quick+=button("确认请假","确认请假",leave.id);
-  else if(eligible) quick+=button("请假该班段","申请请假",eligible.id);
-  if(offer) quick+=button("接受该时段","接受邀约",offer.id)+button("拒绝邀约","拒绝邀约",offer.id);
-  if(!offer && pending) quick+=button("切换为"+nameOf(pending.employee),"switch",pending.employee);
-  if(me!=="manager" && state.approvals.some(a=>a.status==="待审批")) quick+=button("切换为店长","switch","manager");
+  if(manager){
+    for(const approval of state.approvals.filter(a=>a.status==="待审批")){
+      const item=state.cases.find(c=>c.id===approval.case_id);
+      quick+='<div class="approval-actions"><span>'+esc(item ? item.period+" · "+item.role : "跨店借调")+'</span>'+button("批准借调","approve",approval.id)+button("驳回","deny",approval.id)+'</div>';
+    }
+  }else{
+    const eligible = state.roster.find(s=>s.employee===me && s.start>=state.clock.slice(0,16));
+    if(leave) quick+=button("确认请假","确认请假",leave.id);
+    else if(eligible) quick+=button("请假该班段","申请请假",eligible.id);
+    if(offer) quick+=button("接受该时段","接受邀约",offer.id)+button("拒绝邀约","拒绝邀约",offer.id);
+    const openings=state.cases.filter(c=>c.status==="邀约中" && c.employee!==me && c.id!==offer?.case_id);
+    for(const item of openings){
+      const queued=state.volunteers.some(v=>v.case_id===item.id && v.employee===me && v.status==="排队中");
+      const suffix=openings.length>1 ? " · "+item.period+" · "+item.role : "";
+      quick+=queued ? '<span class="queue-note">'+esc("已报名，等待顺延"+suffix)+'</span>' : button("主动顶班"+suffix,"主动顶班",item.id);
+    }
+    if(!offer && pending) quick+=button("切换为"+nameOf(pending.employee),"switch",pending.employee);
+    if(state.approvals.some(a=>a.status==="待审批")) quick+=button("查看店长会话","switch","manager");
+  }
   $("quick").innerHTML=quick;
   $("period-kind").textContent = state.shift_start ? (state.shift_current ? "进行中的班次" : "下一班次") : "班次";
   $("period-label").textContent = state.period;
@@ -88,6 +118,14 @@ function renderClock(){
   $("clock-distance").textContent = distance === null ? ""
     : distance === 0 ? "已到开班时间" : (distance > 0 ? "距开班 " : "已开班 ") + minutesText(Math.abs(distance));
   for (const control of document.querySelectorAll(".clock-controls button")) control.disabled = movingClock;
+}
+function switchChat(next){
+  if(!state || next===chat) return;
+  drafts[chat]=$("body").value;
+  chat=next;
+  $("body").value=drafts[chat];
+  render();
+  $("feed").scrollTop=$("feed").scrollHeight;
 }
 function offerWait(offer){
   if (!offer.invited_at) return "—";
@@ -114,6 +152,7 @@ function caseView(){
   return state.cases.map(c=>{
     const events=state.audit.filter(e=>e.case_id===c.id), last=events.find(e=>e.data.ranking);
     const offers=state.offers.filter(o=>o.case_id===c.id).reverse(), approval=state.approvals.find(a=>a.case_id===c.id);
+    const volunteers=state.volunteers.filter(v=>v.case_id===c.id);
     return '<article class="case"><div class="sectionhead"><h3>'+esc(nameOf(c.employee))+' · '+esc(c.role)+'</h3>'+badge(c.status,c.status!=="已补位")+'</div>'+
       '<p class="note">'+esc(c.period)+'<br>请假说明 · '+esc(c.reason)+'</p>'+
       (offers.length?table(["受邀人","邀约状态","发出 / 截止","回复时间","等待","说明"],offers.map(o=>[
@@ -121,6 +160,7 @@ function caseView(){
         esc(timestamp(o.invited_at))+"<br>"+esc(timestamp(o.expires_at)),esc(timestamp(o.replied_at)),
         esc(offerWait(o)),esc(o.reason||"—")
       ])):"")+
+      (volunteers.length?'<p class="note">主动顶班队列 · 按候选顺位处理</p>'+table(["员工","状态"],volunteers.map(v=>[esc(nameOf(v.employee)),esc(v.status)])):"")+
       (approval?'<p class="note">跨店借调 · '+esc(approval.status)+'</p>'+(approval.status==="待审批"?(speaker()==="manager"?button("批准借调","approve",approval.id)+button("驳回","deny",approval.id):button("切换店长审批","switch","manager")):""):"")+
       (last?ranking(last):"")+'</article>';
   }).join("");
@@ -156,7 +196,7 @@ function desk(){
 }
 async function send(action, target){
   const shortcuts={"确认请假":"确认该时段请假","接受邀约":"接受该时段邀约","拒绝邀约":"拒绝邀约",
-                   "询问班表":"查询当前或下一班表","询问排班原因":"为什么这样排班？"};
+                   "询问班表":"查询当前或下一班表","询问排班原因":"为什么这样排班？","主动顶班":"主动顶班"};
   if(action==="申请请假"){
     const shift=state.roster.find(item=>item.id===target);
     if(!shift)return;
@@ -164,17 +204,24 @@ async function send(action, target){
   }
   const body=action?shortcuts[action]:$("body").value.trim();
   if(!body) return;
-  if(!action) $("body").value="";
-  const req={message_id:crypto.randomUUID(),sender_id:speaker(),chat_id:"coffee-shanghai",text:body};
+  const sentChat=chat;
+  if(!action) $("body").value=drafts[sentChat]="";
+  const req={message_id:crypto.randomUUID(),sender_id:speaker(),chat_id:sentChat,text:body};
   if(action && action !== "询问排班原因") Object.assign(req,{action,target});
   try{
     const result=await post("message",req);
     if(result.status==="待重试") notice(result.result);
     await refresh();
     if(action==="接受邀约" && state.cases.some(c=>c.order?.message===req.message_id)) tab="orders";
-    else if(action==="确认请假" || action==="拒绝邀约") tab="cases";
+    else if(action==="确认请假" || action==="拒绝邀约" || action==="主动顶班") tab="cases";
     desk(); $("feed").scrollTop=$("feed").scrollHeight;
-  }catch(e){if(!action && !$("body").value) $("body").value=body; notice(e.message);}
+  }catch(e){
+    if(!action){
+      if(chat===sentChat && !$("body").value) $("body").value=body;
+      else if(chat!==sentChat && !drafts[sentChat]) drafts[sentChat]=body;
+    }
+    notice(e.message);
+  }
 }
 $("composer").onsubmit=e=>{e.preventDefault();send();};
 $("body").onkeydown=e=>{if(e.key==="Enter" && !e.shiftKey && !e.isComposing && e.keyCode!==229){e.preventDefault();send();}};
@@ -217,10 +264,15 @@ $("clockform").onsubmit = (event) => {
 };
 document.addEventListener("click",async e=>{
   const b=e.target.closest("button"); if(!b) return;
+  if(b.dataset.chat){switchChat(b.dataset.chat);return;}
   if(b.dataset.tab){tab=b.dataset.tab;desk();return;}
   const action=b.dataset.action, id=b.dataset.id; if(!action) return;
   try{
-    if(action==="switch"){$("speaker").value=id;render();return;}
+    if(action==="switch"){
+      if(id==="manager") switchChat(MANAGER);
+      else{$("speaker").value=id;switchChat(GROUP);render();}
+      return;
+    }
     if(action==="retry"){await post("retry",{message_id:id});await refresh();return;}
     if(action==="approve" || action==="deny"){await post("review",{id,sender_id:speaker(),approve:action==="approve"});await refresh();return;}
     if(action==="editrules"){
@@ -268,7 +320,7 @@ $("apply").onclick=async()=>{
 $("reset").onclick=()=>$("resetbox").showModal();
 $("cancelreset").onclick=()=>$("resetbox").close();
 $("doreset").onclick=async()=>{
-  try{await post("reset",{});$("speaker").value="E01";tab="shift";$("resetbox").close();await refresh();render();}catch(e){notice(e.message);}
+  try{await post("reset",{});$("speaker").value="E01";chat=GROUP;drafts[GROUP]=drafts[MANAGER]=$("body").value="";tab="shift";$("resetbox").close();await refresh();render();}catch(e){notice(e.message);}
 };
 refresh().catch(e=>notice(e.message));
 setInterval(()=>{if(!document.hidden)refresh().catch(e=>notice(e.message));},1000);

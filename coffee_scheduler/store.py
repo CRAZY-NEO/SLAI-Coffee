@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone, timedelta
 
 CHAT = "coffee-shanghai"
+MANAGER_CHAT = "coffee-manager"
 TZ = timezone(timedelta(hours=8))
 CLOCK = "2026-11-27T20:00:00+08:00"
 START = "2026-11-28T07:00"
@@ -87,6 +88,8 @@ CREATE TABLE IF NOT EXISTS leave_questions(employee TEXT PRIMARY KEY REFERENCES 
 CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,case_id TEXT REFERENCES cases,employee TEXT,status TEXT,reason TEXT,
     invited_at TEXT,replied_at TEXT,expires_at TEXT,closed_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_offer ON offers(case_id) WHERE status='待回复';
+CREATE TABLE IF NOT EXISTS volunteers(case_id TEXT REFERENCES cases,employee TEXT REFERENCES employees,status TEXT,
+    PRIMARY KEY(case_id,employee));
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,case_id TEXT UNIQUE REFERENCES cases,status TEXT);
 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,chat TEXT,sender TEXT,sent TEXT,text TEXT,status TEXT,
     binding TEXT,attempt TEXT,source TEXT,model TEXT);
@@ -159,10 +162,14 @@ def initialize(path):
         if "kind" not in question_columns:
             db.execute("ALTER TABLE leave_questions ADD COLUMN kind TEXT NOT NULL DEFAULT 'date'")
         db.execute("UPDATE messages SET status='待重试',attempt='' WHERE status='处理中'")
+        db.execute("""UPDATE messages SET chat=? WHERE chat=? AND (sender='manager' OR
+                      (sender='agent' AND (text LIKE '已由%接班，周工时为%' OR text LIKE '%已提交跨店借调申请。'
+                       OR text LIKE '借调已批准，待落实%' OR text LIKE '借调未批准，仍待补%')))""",
+                   (MANAGER_CHAT, CHAT))
 
 
 def reset(db):
-    for table in ("audit", "calls", "messages", "approvals", "offers", "cases", "shifts",
+    for table in ("audit", "calls", "messages", "approvals", "volunteers", "offers", "cases", "shifts",
                   "leave_questions", "availability", "demand", "week_base", "employees", "rules"):
         db.execute(f"DELETE FROM {table}")
     seed(db)
@@ -176,6 +183,6 @@ def log(db, case, mid, kind, data):
                (case, mid, demo_time(db), kind, dump(data)))
 
 
-def say(db, value):
+def say(db, value, chat=CHAT):
     db.execute("INSERT INTO messages(id,chat,sender,sent,text,status) VALUES(?,?,?,?,?,?)",
-               (uid(), CHAT, "agent", demo_time(db), value, "已发送"))
+               (uid(), chat, "agent", demo_time(db), value, "已发送"))

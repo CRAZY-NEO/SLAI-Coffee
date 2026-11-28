@@ -10,6 +10,10 @@ main{max-width:1540px;padding:32px max(4vw,18px) 38px;margin:auto}.headline,.sec
 .clock-controls button { font-size: 13px; padding: 6px 10px; }
 .clock-controls button:disabled, #opening-preset:disabled { opacity: .5; cursor: default; }
 #clock-target { width: 100%; }
+#channels { border-top: 0; }
+.approval-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; width: 100%; }
+.approval-actions > span { width: 100%; font-size: 12px; color: var(--muted); }
+.queue-note { padding: 5px 0; font-size: 12px; color: var(--muted); }
 @media(max-width: 640px) {
   .headline { flex-direction: column; align-items: flex-start; gap: 10px; }
   .clock { text-align: left; }
