@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="咖啡门店请假与动态排班演示">
+  <title>SLAI-Coffee 排班工作台</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="frame header-content">
+      <div class="identity">
+        <div class="brand-mark" aria-hidden="true"><span></span></div>
+        <div><p id="store">SLAI-Coffee</p><h1>门店排班</h1></div>
+      </div>
+      <div class="context"><span>演示时间</span><strong id="reference-date">—</strong></div>
+    </div>
+  </header>
+  <main class="frame">
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <div class="dashboard">
+      <section class="panel entry" aria-labelledby="leave-title">
+        <h2 id="leave-title">录入请假</h2>
+        <form id="leave-form">
+          <label for="employee">请假员工</label>
+          <select id="employee" name="employee" required disabled></select>
+          <label for="message">请假消息</label>
+          <textarea id="message" name="message" rows="3" maxlength="500"
+                    placeholder="例如：发烧了，明早来不了"></textarea>
+          <div class="actions">
+            <button class="primary" id="preview-button" type="submit" disabled>预览班次</button>
+            <button id="manual-button" type="button" class="quiet" disabled>按所选班段预览</button>
+            <button id="example-button" type="button" class="quiet" disabled>填入示例</button>
+          </div>
+        </form>
+        <div class="preview" id="preview" aria-live="polite" hidden></div>
+      </section>
+      <section class="panel schedule" aria-labelledby="schedule-title">
+        <div class="panel-heading">
+          <h2 id="schedule-title">高峰班表</h2>
+          <span class="badge" id="coverage">加载中</span>
+        </div>
+        <label for="shift">高峰班段</label>
+        <select id="shift" disabled></select>
+        <div class="table-scroll">
+          <table><thead><tr><th>岗位</th><th>排班员工</th><th>周工时</th><th>班段成本</th></tr></thead>
+            <tbody id="roster"></tbody></table>
+        </div>
+        <p id="coverage-cost" class="caption"></p>
+      </section>
+      <section class="panel workspace" aria-labelledby="events-title">
+        <div class="panel-heading">
+          <h2 id="events-title">请假与补位记录</h2>
+          <select id="event-select" aria-label="选择请假事件" hidden></select>
+        </div>
+        <div id="event-content" aria-live="polite"><p class="empty">暂无请假记录。</p></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

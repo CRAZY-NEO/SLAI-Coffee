@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>梧桐咖啡 · 排班工作台</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body>
+<header><div class="brand"><span class="cup" aria-hidden="true"></span><strong>梧桐咖啡</strong><span class="line"></span><span>门店运营</span></div>
+<div class="tools"><button id="settings">模型设置</button><button id="reset">重置样例</button></div></header>
+<main><div class="headline"><div><div class="store">上海梧桐店</div><h1>排班工作台</h1></div>
+<section class="clock" aria-label="演示时钟">
+  <div class="clock-reading"><span>演示时间 · 上海</span><time id="clock-value">—</time><span id="clock-distance"></span></div>
+  <div class="clock-controls">
+    <button type="button" data-clock-minutes="1" disabled>+1 分钟</button>
+    <button type="button" data-clock-minutes="5" disabled>+5 分钟</button>
+    <button type="button" data-clock-minutes="15" disabled>+15 分钟</button>
+    <button type="button" id="open-clock" disabled>设定时间</button>
+  </div>
+</section></div>
+<div class="layout"><section class="panel chat"><div class="panel-head"><div class="groupicon" aria-hidden="true">群</div><div><h2>梧桐店工作群</h2><small id="mode">加载中…</small></div></div>
+<div id="feed" role="log" aria-label="群聊消息"></div>
+<div class="compose"><div class="identity"><label for="speaker">发言身份</label><select id="speaker"></select></div><div id="quick"></div>
+<form id="composer"><textarea id="body" maxlength="2000" rows="2" aria-label="群消息" placeholder="输入群消息…"></textarea><button class="primary" type="submit">发送</button></form></div></section>
+<section class="panel desk"><div class="desk-head"><div class="store">店长工作台</div>
+<h2 id="period-kind">班次</h2><div class="sub" id="period-label"></div></div>
+<div id="coverage"></div><nav id="tabs" aria-label="工作台视图"><button data-tab="shift" class="on">班表</button><button data-tab="cases">补位进度</button><button data-tab="orders">变更单</button><button data-tab="log">日志</button><button data-tab="rules">规则</button></nav>
+<div id="deskbody"></div></section></div></main>
+<dialog id="model"><form method="dialog" class="dlghead"><h2>模型设置</h2><button aria-label="关闭">×</button></form>
+<p class="sub">在线模式会将当前消息和相关待办发送至所选模型。解释排班时会附上班表和候补校验依据。</p>
+<label>解析方式<select id="modelmode"><option value="offline">离线指令</option><option value="online">真实模型 API</option></select></label>
+<div id="online"><label>服务预设<select id="preset"><option value="">自定义兼容服务</option><option value="https://api.openai.com/v1">OpenAI</option><option value="http://127.0.0.1:8000/v1">本地兼容服务</option></select></label>
+<label>Base URL<input id="base" placeholder="https://…/v1" autocomplete="off"></label><label>模型 ID<input id="modelid" autocomplete="off"></label>
+<label>凭据来源<select id="credential"><option value="temp">临时 API Key</option><option value="backend">后端预配置凭据</option></select></label>
+<label id="keylabel">API Key<input type="password" id="key" autocomplete="new-password"></label><button id="test">测试连接</button></div>
+<p id="testresult" role="status"></p><div class="foot"><button class="primary" id="apply">应用配置</button></div></dialog>
+<dialog id="rulebox"><form method="dialog" class="dlghead"><h2>更新门店规则</h2><button aria-label="关闭">×</button></form>
+<form id="ruleform"><label>正常工时阈值（分钟）<input type="number" min="0" max="10080" required id="threshold"></label><label>单人周上限（分钟）<input type="number" min="0" max="10080" required id="cap"></label><label>加班倍率<input type="number" min="1" max="10" step="0.001" required id="multiplier"></label><div class="foot"><button class="primary">保存新版本</button></div></form></dialog>
+<dialog id="clockbox">
+  <form method="dialog" class="dlghead"><h2>设定演示时间</h2><button aria-label="关闭">×</button></form>
+  <form id="clockform">
+    <label for="clock-target">上海本地日期与时间<input type="datetime-local" id="clock-target" required></label>
+    <p id="clock-error" class="sub" role="status"></p>
+    <div class="foot"><button type="button" id="opening-preset">选用开班前 15 分钟</button><button class="primary" id="save-clock">推进到此时间</button></div>
+  </form>
+</dialog>
+<dialog id="resetbox"><h2>重置演示数据？</h2><p>本机群消息、班表、变更单、规则和演示时钟将恢复到初始样例。当前模型配置会保留。</p><div class="foot"><button id="cancelreset">取消</button><button id="doreset" class="primary">确认重置</button></div></dialog>
+<div id="notice" role="status" hidden></div></body></html>
