@@ -1,8 +1,12 @@
 """Conversation routing and volunteer handoff acceptance tests using disposable stores."""
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
+import parser as language
 from service import Agent
 from store import CHAT, CLOCK, LEAD, MANAGER_CHAT, WEEK, connect, uid
 
@@ -173,6 +177,96 @@ class Collaboration(unittest.TestCase):
                     self.assertEqual(reset[key], [])
                 self.assertEqual(reset["clock"], CLOCK)
                 self.assertEqual({row["employee"] for row in reset["roster"]}, {"E01", "E06", "E07"})
+
+    def test_legacy_three_column_registration_survives_migration_and_handoff(self):
+        case = self.start()
+        self.volunteer("E03", case)
+        original, = self.app.state()["volunteers"]
+        self.app.advance_clock({"minutes": 5})
+        with connect(self.path, True) as db:
+            old = db.execute("SELECT case_id,employee,status FROM volunteers").fetchall()
+            db.execute("DROP TABLE volunteers")
+            db.execute("""CREATE TABLE volunteers(case_id TEXT REFERENCES cases,
+                          employee TEXT REFERENCES employees,status TEXT,
+                          PRIMARY KEY(case_id,employee))""")
+            db.executemany("INSERT INTO volunteers VALUES(?,?,?)", old)
+        self.app = Agent(self.path)
+        migrated, = self.app.state()["volunteers"]
+        self.assertEqual((migrated["case_id"], migrated["employee"], migrated["status"]),
+                         (case["id"], "E03", "排队中"))
+        self.assertTrue({"message", "registered_at", "reason"} <= migrated.keys())
+        self.assertEqual((migrated["message"], migrated["registered_at"]),
+                         (original["message"], original["registered_at"]))
+        self.assertNotEqual(migrated["registered_at"], self.app.state()["clock"])
+        self.msg("E02", "拒绝邀约")
+        final = self.app.state()
+        self.assertEqual(final["volunteers"][0]["status"], "已接班")
+        self.assertEqual((final["cases"][0]["order"]["new_name"], final["cases"][0]["order"]["source"]),
+                         ("苏晴", "自愿补班"))
+        self.assertEqual(len(final["offers"]), 1)
+        self.assertEqual(final["offers"][0]["status"], "已拒绝")
+
+    def test_explicit_time_selects_one_of_multiple_volunteer_windows(self):
+        self.msg("E01", "明天九点到十一点请假")
+        self.msg("E01", "确认请假")
+        self.msg("E09", "明天十七点到二十一点请假")
+        self.msg("E09", "确认请假")
+        before = self.app.state()
+        self.assertEqual(len([case for case in before["cases"] if case["status"] == "邀约中"]), 2)
+        self.msg("E03", "自愿补班")
+        self.assertEqual(self.app.state()["volunteers"], [])
+        self.msg("E03", "明天九点到十一点我来顶班")
+        after = self.app.state()
+        registered, = after["volunteers"]
+        selected = next(case for case in after["cases"] if case["id"] == registered["case_id"])
+        self.assertEqual((selected["employee"], selected["requested_start"], selected["requested_end"]),
+                         ("E01", "2026-11-28T09:00", "2026-11-28T11:00"))
+        self.assertEqual(after["offers"], before["offers"])
+
+    def test_unregistered_higher_ranked_candidate_is_invited_before_a_volunteer(self):
+        self.msg("E01", "明天九点到十一点请假")
+        self.msg("E01", "确认请假")
+        self.msg("E04", "自愿补班")
+        self.msg("E02", "拒绝邀约")
+        waiting = self.app.state()
+        self.assertEqual([(offer["employee"], offer["status"]) for offer in waiting["offers"]],
+                         [("E03", "待回复"), ("E02", "已拒绝")])
+        self.assertEqual(waiting["volunteers"][0]["status"], "排队中")
+        self.assertIsNone(waiting["cases"][0]["order"])
+        self.msg("E03", "拒绝邀约")
+        after = self.app.state()
+        self.assertEqual(after["cases"][0]["order"]["new_name"], "方远")
+        self.assertEqual(after["volunteers"][0]["status"], "已接班")
+        self.assertEqual(len(after["offers"]), 2)
+
+    def test_delayed_model_volunteer_cannot_join_a_replacement_case(self):
+        self.msg("E01", "明天九点到十一点请假")
+        self.msg("E01", "确认请假")
+        original = self.app.state()["cases"][0]["id"]
+        self.app.settings.active = language.Config("https://example.invalid/v1", "fixture-model", "fixture-key")
+        begun, release = threading.Event(), threading.Event()
+
+        def delayed(*args):
+            begun.set()
+            release.wait(4)
+            return language.result(language.VOLUNTEER)
+
+        with patch.object(language, "model_call", side_effect=delayed), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.msg, "E03", "那一段我能帮忙顶一下")
+            try:
+                self.assertTrue(begun.wait(3))
+                self.msg("E01", "我现在可以上班了")
+                self.msg("E01", "明天九点到十一点请假", action="申请请假")
+                draft = next(case for case in self.app.state()["cases"] if case["status"] == "待本人确认")
+                self.msg("E01", "确认请假", action="确认请假", target=draft["id"])
+            finally:
+                release.set()
+            future.result()
+        state = self.app.state()
+        self.assertEqual(next(case for case in state["cases"] if case["id"] == original)["status"], "已恢复原班")
+        self.assertEqual(next(case for case in state["cases"] if case["id"] != original)["status"], "邀约中")
+        self.assertEqual(state["volunteers"], [])
+        self.assertNotIn("E03", {row["employee"] for row in state["roster"]})
 
 
 if __name__ == "__main__":

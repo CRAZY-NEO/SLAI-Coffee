@@ -221,6 +221,93 @@ class Scheduling(unittest.TestCase):
         self.assertIsNone(self.app.state()["shift_start"])
         self.assertEqual(self.app.state()["roster"], [])
 
+    def test_volunteers_wait_for_timeout_and_follow_candidate_rank(self):
+        self.msg("E01", "明天九点到十一点请假")
+        self.msg("E01", "确认")
+        waiting = self.app.state()
+        original, = waiting["offers"]
+        self.assertEqual(original["employee"], "E02")
+
+        self.msg("E04", "可以自愿加班")
+        self.msg("E03", "明天九点到十一点我来顶班")
+        self.msg("E03", "自愿补班")
+        registered = self.app.state()
+        self.assertEqual(registered["roster"], waiting["roster"])
+        self.assertEqual(registered["offers"], waiting["offers"])
+        self.assertEqual([(v["employee"], v["status"]) for v in registered["volunteers"]],
+                         [("E04", "排队中"), ("E03", "排队中")])
+
+        self.app.advance_clock({"at": original["expires_at"][:16]})
+        after = Agent(self.path).state()
+        self.assertEqual(after["offers"][0]["status"], "超时未回复")
+        self.assertEqual([(v["employee"], v["status"]) for v in after["volunteers"]],
+                         [("E04", "已关闭"), ("E03", "已接班")])
+        order = after["cases"][0]["order"]
+        self.assertEqual((order["new_name"], order["source"], order["registered_at"]),
+                         ("苏晴", "自愿补班", CLOCK))
+        self.assertEqual([(s["employee"], s["start"], s["end"]) for s in after["roster"] if s["employee"] == "E03"],
+                         [("E03", "2026-11-28T09:00", END)])
+        self.msg("E02", "接受该时段邀约", action="接受邀约", target=original["id"])
+        self.assertEqual(self.app.state()["roster"], after["roster"])
+
+    def test_first_invitee_acceptance_closes_volunteer_queue(self):
+        self.msg("E01", "明天九点到十一点请假")
+        self.msg("E01", "确认")
+        gap, = self.app.state()["cases"]
+        self.msg("E03", "我不能自愿加班")
+        self.msg("E03", "苏晴可以自愿加班")
+        self.msg("E03", "八点到九点我可以自愿加班")
+        for question in ("我可以自愿补班吗", "我可以顶班么。", "我能自愿加班呢", "我来顶班吧"):
+            with self.subTest(question=question):
+                self.msg("E03", question)
+                self.assertEqual(self.app.state()["volunteers"], [])
+        self.assertEqual(self.app.state()["volunteers"], [])
+        self.msg("E03", gap["period"] + " 自愿补班", action="自愿补班", target=gap["id"])
+        self.assertEqual(self.app.state()["volunteers"][0]["status"], "排队中")
+        self.msg("E02", "接受邀约")
+        after = self.app.state()
+        self.assertEqual(after["cases"][0]["order"]["new_name"], "许宁")
+        self.assertEqual(after["volunteers"][0]["status"], "已关闭")
+        self.assertFalse(any(shift["employee"] == "E03" for shift in after["roster"]))
+
+    def test_rejection_uses_next_volunteer_when_highest_rank_no_longer_qualifies(self):
+        self.msg("E01", "明天九点到十一点请假")
+        self.msg("E01", "确认")
+        self.msg("E03", "自愿补班")
+        self.msg("E04", "自愿补班")
+        with connect(self.path, True) as db:
+            db.execute("UPDATE week_base SET minutes=? WHERE employee='E03' AND week=?", (39 * 60, WEEK))
+        self.msg("E02", "拒绝邀约")
+        after = self.app.state()
+        self.assertEqual([(v["employee"], v["status"]) for v in after["volunteers"]],
+                         [("E03", "已失效"), ("E04", "已接班")])
+        self.assertIn("周上限拦截", after["volunteers"][0]["reason"])
+        self.assertEqual(after["cases"][0]["order"]["new_name"], "方远")
+        self.assertEqual(after["offers"][0]["status"], "已拒绝")
+
+    def test_volunteer_can_cover_when_reply_deadline_is_exactly_at_opening(self):
+        self.app.advance_clock({"at": "2026-11-28T08:59"})
+        self.msg("E01", "今天九点到十一点请假")
+        self.msg("E01", "确认")
+        self.msg("E03", "自愿补班")
+        self.app.advance_clock({"minutes": 1})
+        after = self.app.state()
+        self.assertEqual(after["cases"][0]["order"]["new_name"], "苏晴")
+        self.assertEqual(after["offers"][0]["status"], "超时未回复")
+        self.assertEqual(after["approvals"], [])
+
+    def test_model_identifies_volunteer_for_bound_window(self):
+        self.msg("E01", "明天九点到十一点请假")
+        self.msg("E01", "确认")
+        self.online()
+        with patch.object(language, "request_json", return_value=language.result(language.VOLUNTEER)) as provider:
+            self.msg("E03", "那一段我能帮忙顶一下")
+        self.assertEqual(provider.call_args.args[2]["volunteer_windows"],
+                         [{"start": "2026-11-28T09:00", "end": END}])
+        state = self.app.state()
+        self.assertEqual(state["volunteers"][0]["employee"], "E03")
+        self.assertEqual(state["offers"][0]["status"], "待回复")
+
     def test_partial_timeout_uses_missing_segments_start_and_preserves_remainder(self):
         self.app.advance_clock({"at": "2026-11-28T06:59"})
         self.msg("E01", "今早七点到九点请假")
@@ -622,7 +709,7 @@ class Scheduling(unittest.TestCase):
                 self.assertEqual({path for path,_ in captured},{"/v1/chat/completions"})
                 self.assertEqual(set(captured[-1][1]),
                                  {"text","demo_clock","period","pending_leave","leave_draft","leave_followup",
-                                  "effective_leave","multiple_effective_leaves","pending_offer"})
+                                  "effective_leave","multiple_effective_leaves","pending_offer","volunteer_windows"})
             finally:
                 http.shutdown()
                 thread.join()

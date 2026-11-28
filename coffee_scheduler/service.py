@@ -122,9 +122,11 @@ class Agent:
                     bind["approvals"] = [a["id"] for a in rows(db, "SELECT id FROM approvals WHERE status='待审批'")]
                 intent = data.get("action")
                 if intent is not None:
-                    if intent not in ("申请请假", "确认请假", "接受邀约", "拒绝邀约", "询问班表", "主动顶班"):
+                    if intent == "主动顶班":
+                        intent = language.VOLUNTEER
+                    if intent not in ("申请请假", "确认请假", "接受邀约", "拒绝邀约", "询问班表", language.VOLUNTEER):
                         raise ValueError("未知快捷操作")
-                    if intent in ("接受邀约", "拒绝邀约", "确认请假", "主动顶班"):
+                    if intent in ("接受邀约", "拒绝邀约", "确认请假", language.VOLUNTEER):
                         target = field(data, "target", 100)
                 db.execute("INSERT INTO messages(id,chat,sender,sent,text,binding) VALUES(?,?,?,?,?,?)",
                            (mid, chat, sender, sent, body, dump(bind)))
@@ -139,7 +141,7 @@ class Agent:
                         "驳回借调": "驳回借调", "驳回": "驳回借调",
                     }.get(body.rstrip("。！!"))
                 else:
-                    context_intent = language.volunteer_intent(body) or language.withdrawal_intent(body, bind)
+                    context_intent = language.withdrawal_intent(body, bind) or language.volunteer_intent(body, bind)
                 if not context_intent and language.is_date_reply(body, bind):
                     context_intent = "申请请假"
                 elif not context_intent and bind.get("question_kind") == "end" and language.end_time_reply(body):
@@ -168,6 +170,8 @@ class Agent:
                 parsed = language.result("其他")
             elif context_intent:
                 parsed = language.result(context_intent)
+                if context_intent == language.VOLUNTEER:
+                    parsed = language.guard(parsed, body, names)
             elif language.wants_explanation(body, names):
                 parsed = language.result(language.EXPLAIN)
             else:

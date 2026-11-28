@@ -30,6 +30,12 @@ const empty = s => '<p class="empty">'+esc(s)+'</p>';
 const details = (label, html) => '<details><summary>'+esc(label)+'</summary>'+html+'</details>';
 const facts = pairs => '<dl class="kv">'+pairs.map(([a,b])=>'<dt>'+esc(a)+'</dt><dd>'+esc(b)+'</dd>').join("")+'</dl>';
 
+function canVolunteer(item){
+  const me=speaker(), person=state.people.find(p=>p.id===me);
+  return item.status==="邀约中" && item.employee!==me && person?.role===item.role &&
+    state.offers.some(o=>o.case_id===item.id && o.status==="待回复" && o.employee!==me) &&
+    !state.volunteers.some(v=>v.case_id===item.id && v.employee===me && v.status==="排队中");
+}
 function notice(s){
   clearTimeout(timer); $("notice").textContent=s; $("notice").hidden=false;
   timer=setTimeout(()=>{$("notice").hidden=true;},4500);
@@ -95,11 +101,12 @@ function render(){
     if(leave) quick+=button("确认请假","确认请假",leave.id);
     else if(eligible) quick+=button("请假该班段","申请请假",eligible.id);
     if(offer) quick+=button("接受该时段","接受邀约",offer.id)+button("拒绝邀约","拒绝邀约",offer.id);
-    const openings=state.cases.filter(c=>c.status==="邀约中" && c.employee!==me && c.id!==offer?.case_id);
-    for(const item of openings){
-      const queued=state.volunteers.some(v=>v.case_id===item.id && v.employee===me && v.status==="排队中");
-      const suffix=openings.length>1 ? " · "+item.period+" · "+item.role : "";
-      quick+=queued ? '<span class="queue-note">'+esc("已报名，等待顺延"+suffix)+'</span>' : button("主动顶班"+suffix,"主动顶班",item.id);
+    const openings=state.cases.filter(canVolunteer);
+    if(openings.length===1) quick+=button("自愿补班","自愿补班",openings[0].id);
+    const queued=state.cases.filter(c=>state.volunteers.some(v=>v.case_id===c.id && v.employee===me && v.status==="排队中"));
+    for(const item of queued){
+      const suffix=queued.length>1 ? " · "+item.period+" · "+item.role : "";
+      quick+='<span class="queue-note">'+esc("已报名，等待顺延"+suffix)+'</span>';
     }
     if(!offer && pending) quick+=button("切换为"+nameOf(pending.employee),"switch",pending.employee);
     if(state.approvals.some(a=>a.status==="待审批")) quick+=button("查看店长会话","switch","manager");
@@ -160,7 +167,10 @@ function caseView(){
         esc(timestamp(o.invited_at))+"<br>"+esc(timestamp(o.expires_at)),esc(timestamp(o.replied_at)),
         esc(offerWait(o)),esc(o.reason||"—")
       ])):"")+
-      (volunteers.length?'<p class="note">主动顶班队列 · 按候选顺位处理</p>'+table(["员工","状态"],volunteers.map(v=>[esc(nameOf(v.employee)),esc(v.status)])):"")+
+      (volunteers.length?'<p class="note">自愿补班队列 · 按候选顺位处理</p>'+table(["员工","报名时间","状态","说明"],volunteers.map(v=>[
+        esc(nameOf(v.employee)),esc(timestamp(v.registered_at)),esc(v.status),esc(v.reason||"—")
+      ])):"")+
+      (canVolunteer(c)?button("自愿补班","自愿补班",c.id):"")+
       (approval?'<p class="note">跨店借调 · '+esc(approval.status)+'</p>'+(approval.status==="待审批"?(speaker()==="manager"?button("批准借调","approve",approval.id)+button("驳回","deny",approval.id):button("切换店长审批","switch","manager")):""):"")+
       (last?ranking(last):"")+'</article>';
   }).join("");
@@ -170,8 +180,11 @@ function orderView(){
   if(!orders.length) return empty("接班人接受整班并通过复核后，这里将显示排班变更单。");
   return orders.map(o=>{
     const r=o.replacement;
+    const confirmation=o.source==="自愿补班"
+      ? [["补班来源","自愿补班"],["报名时间",timestamp(o.registered_at)]]
+      : [["补班来源",o.source||"历史记录未标注"],["邀约发出时间",timestamp(o.invited_at)],["员工回复时间",timestamp(o.replied_at)],["回复用时",minutesText(o.reply_wait_minutes)]];
     return '<article class="receipt"><div class="sectionhead"><small>变更单 #'+short(o.case_id)+'</small>'+badge(o.status)+'</div><h3>'+esc(o.old_name)+' → '+esc(o.new_name)+'</h3><p class="sub">'+esc(o.time+" · "+o.role)+'</p>'+
-      facts([["原排班工资",yuan(o.original.pay)],["原员工周工时",hrs(o.original.after)+" → "+hrs(o.original.before)],["接班人周工时",hrs(r.before)+" → "+hrs(r.after)],["正常 / 加班",hrs(r.regular)+" / "+hrs(r.overtime)],["基础工资 + 加班溢价",yuan(r.base)+" + "+yuan(r.premium)],["补班排班工资",yuan(r.pay)],["原班 / 补班规则","v"+o.original_rule+" / v"+o.rule.version],["邀约发出时间",timestamp(o.invited_at)],["员工回复时间",timestamp(o.replied_at)],["回复用时",minutesText(o.reply_wait_minutes)]])+
+      facts([["原排班工资",yuan(o.original.pay)],["原员工周工时",hrs(o.original.after)+" → "+hrs(o.original.before)],["接班人周工时",hrs(r.before)+" → "+hrs(r.after)],["正常 / 加班",hrs(r.regular)+" / "+hrs(r.overtime)],["基础工资 + 加班溢价",yuan(r.base)+" + "+yuan(r.premium)],["补班排班工资",yuan(r.pay)],["原班 / 补班规则","v"+o.original_rule+" / v"+o.rule.version],...confirmation])+
       '<div class="sectionhead"><small>相对事件前原班表</small><b class="amount">'+(o.delta<0?"节省 ":o.delta>0?"增加 ":"持平 ")+yuan(Math.abs(o.delta))+'</b></div>'+
       details("事件前后班表与覆盖",shiftTable(o.before)+shiftTable(o.after)+'<p class="note">'+o.coverage.map(c=>esc(c.role)+" "+c.filled+"/"+c.needed).join(" · ")+'</p>')+
       details("邀约与拦截记录",o.audit.filter(e=>e.data.ranking || e.kind==="拒绝邀约").map(e=>e.data.ranking?ranking(e):'<p class="note">'+esc(nameOf(e.data.employee)+" · "+e.data.reason)+'</p>').join(""))+
@@ -202,6 +215,11 @@ async function send(action, target){
     if(!shift)return;
     shortcuts[action]=shift.start.replace("T"," ")+"–"+shift.end.slice(11,16)+" 请假";
   }
+  if(action==="主动顶班" || action==="自愿补班"){
+    const gap=state.cases.find(c=>c.id===target);
+    if(!gap)return;
+    shortcuts[action]=gap.period+" 自愿补班";
+  }
   const body=action?shortcuts[action]:$("body").value.trim();
   if(!body) return;
   const sentChat=chat;
@@ -213,7 +231,7 @@ async function send(action, target){
     if(result.status==="待重试") notice(result.result);
     await refresh();
     if(action==="接受邀约" && state.cases.some(c=>c.order?.message===req.message_id)) tab="orders";
-    else if(action==="确认请假" || action==="拒绝邀约" || action==="主动顶班") tab="cases";
+    else if(action==="确认请假" || action==="拒绝邀约" || action==="主动顶班" || action==="自愿补班") tab="cases";
     desk(); $("feed").scrollTop=$("feed").scrollHeight;
   }catch(e){
     if(!action){

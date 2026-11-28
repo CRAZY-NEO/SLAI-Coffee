@@ -1,7 +1,7 @@
 import json
 import re
 
-from parser import TIME_PURPOSE, WITHDRAW, WITHDRAW_PROMPT, end_time_reply
+from parser import TIME_PURPOSE, VOLUNTEER, WITHDRAW, WITHDRAW_PROMPT, end_time_reply
 from rules import evaluate, hours, minutes, money, quote, rule, weekly
 from schedule import coverage, current_window, label, roster
 from store import (
@@ -28,6 +28,10 @@ def binding(db, sender):
     now = demo_time(db)[:16]
     shifts = rows(db, """SELECT id FROM shifts WHERE employee=? AND store=? AND status='在岗'
                          AND end>? ORDER BY id""", (sender, STORE, now))
+    volunteer_cases = rows(db, """SELECT c.id,s.start,s.end FROM cases c JOIN shifts s ON s.id=c.shift
+                                  JOIN offers o ON o.case_id=c.id AND o.status='待回复'
+                                  WHERE c.status='邀约中' AND s.store=? AND s.start>?
+                                  ORDER BY s.start,c.rowid""", (STORE, now))
     effective = rows(db, """SELECT c.id,s.start,s.end,c.status,o.status AS offer_status,e.name AS offer_name
                             FROM cases c JOIN shifts s ON s.id=c.shift
                             LEFT JOIN offers o ON o.rowid=(SELECT MAX(rowid) FROM offers WHERE case_id=c.id)
@@ -41,7 +45,8 @@ def binding(db, sender):
     return dict(shifts=[s["id"] for s in shifts], leaves=[c["id"] for c in leaves], leave_draft=draft,
                 effective_leave=active, effective_case=active_id,
                 multiple_effective_leaves=len(effective) > 1,
-                offers=[o["id"] for o in offers], leave_question=question["body"] if question else None,
+                offers=[o["id"] for o in offers], volunteer_cases=volunteer_cases,
+                leave_question=question["body"] if question else None,
                 question_kind=question["kind"] if question else None,
                 period=label(window["start"], window["end"]) if window else "暂无可排班次")
 
@@ -68,9 +73,9 @@ def assess(db, case, mid, offer=None):
     return ranking
 
 
-def close_volunteers(db, cid, assigned=None):
-    db.execute("""UPDATE volunteers SET status=CASE WHEN employee=? THEN '已接班' ELSE '已关闭' END
-                  WHERE case_id=? AND status='排队中'""", (assigned, cid))
+def close_volunteers(db, cid, assigned=None, reason="补位流程已结束"):
+    db.execute("""UPDATE volunteers SET status=CASE WHEN employee=? THEN '已接班' ELSE '已关闭' END,
+                  reason=? WHERE case_id=? AND status='排队中'""", (assigned, reason, cid))
 
 
 def check_volunteers(db, case, mid, ranking):
@@ -79,8 +84,8 @@ def check_volunteers(db, case, mid, ranking):
         candidate = candidates[entry["employee"]]
         if candidate["reasons"]:
             reason = "、".join(candidate["reasons"])
-            db.execute("UPDATE volunteers SET status='已失效' WHERE case_id=? AND employee=?",
-                       (case["id"], entry["employee"]))
+            db.execute("UPDATE volunteers SET status='已失效',reason=? WHERE case_id=? AND employee=?",
+                       (reason, case["id"], entry["employee"]))
             log(db, case["id"], mid, "主动顶班失效", dict(employee=entry["employee"], reason=reason))
             say(db, f"@{candidate['name']} {label(**case_window(db, case))} 的主动顶班无法继续：{reason}。")
 
@@ -94,15 +99,12 @@ def refresh_volunteers(db, mid):
             check_volunteers(db, case, mid, evaluate(db, shift_of(db, case), case["id"]))
 
 
-def volunteer(db, sender, mid, target=None):
-    pending = rows(db, """SELECT c.*,o.employee AS invitee FROM cases c JOIN offers o ON o.case_id=c.id
-                          WHERE c.status='邀约中' AND o.status='待回复' ORDER BY c.rowid""")
-    if target is not None:
-        pending = [case for case in pending if case["id"] == target]
-    if len(pending) != 1:
-        say(db, "请点击具体缺口的「主动顶班」按钮。" if pending else "当前没有可报名的待回复缺口。")
+def register_volunteer(db, window, sender, mid, sent):
+    case = one(db, """SELECT c.*,o.employee AS invitee FROM cases c JOIN offers o ON o.case_id=c.id
+                       WHERE c.id=? AND c.status='邀约中' AND o.status='待回复'""", (window["id"],))
+    if not case:
+        say(db, "当前没有可报名的待回复缺口。")
         return
-    case = pending[0]
     if case["invitee"] == sender:
         say(db, f"@{name(db, sender)} 当前邀约已发给你，请直接回复接受或拒绝。")
         return
@@ -115,11 +117,13 @@ def volunteer(db, sender, mid, target=None):
         log(db, case["id"], mid, "主动顶班拦截", dict(employee=sender, reason=reason))
         say(db, f"@{candidate['name']} 无法顶班：{reason}。")
         return
-    changed = db.execute("""INSERT INTO volunteers VALUES(?,?,'排队中')
-                            ON CONFLICT(case_id,employee) DO UPDATE SET status='排队中'
-                            WHERE status='已失效'""", (case["id"], sender)).rowcount
+    changed = db.execute("""INSERT INTO volunteers(case_id,employee,status,message,registered_at,reason)
+                            VALUES(?,?,'排队中',?,?,'') ON CONFLICT(case_id,employee) DO UPDATE SET
+                            status='排队中',message=excluded.message,registered_at=excluded.registered_at,reason=''
+                            WHERE status='已失效'""", (case["id"], sender, mid, sent)).rowcount
     if changed:
-        log(db, case["id"], mid, "主动顶班报名", dict(employee=sender))
+        log(db, case["id"], mid, "主动顶班报名", dict(employee=sender, registered_at=sent,
+                                                 start=window["start"], end=window["end"]))
     say(db, f"@{candidate['name']} {'已加入' if changed else '已在'} {label(**case_window(db, case))} 的顶班队列。"
             "先等当前受邀员工回复，按现有候补顺位轮到你时会重新复核并自动接班。")
 
@@ -129,33 +133,38 @@ def escalate(db, case, mid, reason):
     period = label(**case_window(db, case))
     db.execute("INSERT INTO approvals VALUES(?,?,'待审批')", (uid(), cid))
     db.execute("UPDATE cases SET status='待店长审批' WHERE id=?", (cid,))
-    close_volunteers(db, cid)
+    close_volunteers(db, cid, reason="缺口已转店长审批")
     log(db, cid, mid, "申请跨店借调", dict(period=period, role=case["role"], reason=reason))
     say(db, f"{reason}。{period} 缺 1 名{case['role']}，已提交跨店借调申请。", chat=MANAGER_CHAT)
 
 
 def invite(db, case, mid):
     window = case_window(db, case)
-    start = window["start"]
+    starts_at = shift_timestamp(window["start"])
     invited_at = demo_time(db)
-    if invited_at >= shift_timestamp(start):
+    if invited_at > starts_at:
         escalate(db, case, mid, "已到开班时间，仍未确定接班人")
         return
     ranked = assess(db, case, mid)
     cid = case["id"]
     check_volunteers(db, case, mid, ranked)
-    first = next((r for r in ranked if not r["reasons"]), None)
+    queued = {item["employee"]: item for item in rows(db,
+              "SELECT * FROM volunteers WHERE case_id=? AND status='排队中'", (cid,))}
+    first = next((r for r in ranked if not r["reasons"]
+                  and (invited_at < starts_at or r["id"] in queued)), None)
+    if first and first["id"] in queued:
+        complete_coverage(db, case, mid, first, registration=queued[first["id"]])
+        return
+    if invited_at == starts_at:
+        escalate(db, case, mid, "已到开班时间，仍未确定接班人")
+        return
     if first:
         oid = uid()
-        expires = offer_deadline(invited_at, start)
+        expires = offer_deadline(invited_at, window["start"])
         db.execute("""INSERT INTO offers(id,case_id,employee,status,reason,invited_at,expires_at)
                       VALUES(?,?,?,'待回复','',?,?)""", (oid, cid, first["id"], invited_at, expires))
         db.execute("UPDATE cases SET status='邀约中' WHERE id=?", (cid,))
         log(db, cid, mid, "发出邀约", dict(offer=oid, employee=first["id"], expires_at=expires))
-        if one(db, "SELECT employee FROM volunteers WHERE case_id=? AND employee=? AND status='排队中'",
-               (cid, first["id"])):
-            reply(db, oid, first["id"], mid, invited_at, True, "主动顶班顺延", automatic=True)
-            return
         say(db, f"@{first['name']} 可以接 {label(**window)} 的{case['role']}班段吗？请在 "
                 f"{expires[11:16]} 前回复接受或拒绝。其他员工可报名主动顶班。")
     else:
@@ -426,7 +435,7 @@ def restore_leave(db, sender, mid, cid):
     restore_shift(db, case, shift)
     db.execute("UPDATE cases SET status='已恢复原班' WHERE id=?", (cid,))
     db.execute("UPDATE offers SET status='已取消',reason='原员工已恢复原班',closed_at=? WHERE id=?", (now, offer["id"]))
-    close_volunteers(db, cid)
+    close_volunteers(db, cid, reason="原员工已恢复原班")
     log(db, cid, mid, "恢复原班", dict(employee=sender, start=start, end=end, offer=offer["id"],
                                        rule=policy["version"], cost=quote(before, added, staff["rate"], policy)))
     period = label(start, end)
@@ -443,8 +452,11 @@ def withdraw_leave(db, sender, mid, live):
                 return
             period = label(leave["start"], leave["end"])
             detail = ""
-            if leave["status"] == "已补位" and leave["offer_status"] == "已接受":
-                detail = f"{leave['offer_name']}已确认补班。"
+            if leave["status"] == "已补位":
+                record = one(db, "SELECT order_json FROM cases WHERE id=?", (live["effective_case"],))
+                replacement = json.loads(record["order_json"] or "{}").get("new_name")
+                if replacement:
+                    detail = f"{replacement}已确认补班。"
             elif leave["status"] == "待店长审批":
                 detail = "补位方案正在等待店长审批。"
             say(db, f"@{name(db, sender)} 我理解你可以回来上班。{period} 的请假已生效。"
@@ -462,7 +474,7 @@ def withdraw_leave(db, sender, mid, live):
     say(db, f"@{name(db, sender)} 已撤回 {label(**live['leave_draft'])} 的请假草稿，原班照常。")
 
 
-def reply(db, oid, sender, mid, sent, accept, reason, *, automatic=False):
+def reply(db, oid, sender, mid, sent, accept, reason):
     offer = one(db, "SELECT * FROM offers WHERE id=? AND employee=? AND status='待回复'", (oid, sender))
     if not offer:
         say(db, "没有与本人匹配的有效邀约。")
@@ -482,21 +494,32 @@ def reply(db, oid, sender, mid, sent, accept, reason, *, automatic=False):
         say(db, f"@{name(db, sender)} 复核未通过：{why}。")
         invite(db, case, mid)
         return
+    complete_coverage(db, case, mid, result, offer=offer, sent=sent)
+
+
+def complete_coverage(db, case, mid, result, *, offer=None, sent=None, registration=None):
+    cid = case["id"]
+    oid = offer["id"] if offer else None
     shift = shift_of(db, case)
     window = case_window(db, case)
     slot = next((d for d in coverage(db, window) if d["role"] == case["role"]), None)
     if slot is None or slot["filled"] >= slot["needed"]:
-        db.execute("UPDATE offers SET status='缺口已消除' WHERE id=?", (oid,))
+        if offer:
+            db.execute("UPDATE offers SET status='缺口已消除' WHERE id=?", (oid,))
         db.execute("UPDATE cases SET status='无需补位' WHERE id=?", (cid,))
-        close_volunteers(db, cid)
+        close_volunteers(db, cid, reason="班表已满足岗位配置")
         log(db, cid, mid, "缺口已消除", slot or {})
-        say(db, "最新班表已满足该岗位配置，邀约已关闭。")
+        say(db, "最新班表已满足该岗位配置，补位流程已结束。")
         return
     new_id = uid()
     db.execute("INSERT INTO shifts VALUES(?,?,?,?,?,?,'在岗',?)",
-               (new_id, shift["store"], sender, shift["role"], shift["start"], shift["end"], shift["version"]+1))
-    db.execute("UPDATE offers SET status='已接受' WHERE id=?", (oid,))
-    close_volunteers(db, cid, assigned=sender)
+               (new_id, shift["store"], result["id"], shift["role"], shift["start"], shift["end"], shift["version"]+1))
+    if registration:
+        log(db, cid, mid, "主动顶班落实", dict(employee=result["id"], message=registration["message"],
+                                           registered_at=registration["registered_at"]))
+    else:
+        db.execute("UPDATE offers SET status='已接受' WHERE id=?", (oid,))
+    close_volunteers(db, cid, assigned=result["id"], reason=f"已由{result['name']}补班")
     original = json.loads(case["original_json"])
     policy = rule(db)
     delta = result["pay"] - original["pay"]
@@ -506,15 +529,16 @@ def reply(db, oid, sender, mid, sent, accept, reason, *, automatic=False):
                  new_name=result["name"], role=case["role"], original=original, replacement=result, delta=delta,
                  before=before_roster, after=roster(db, window), coverage=coverage(db, window),
                  original_rule=case["rule"], rule=policy, message=mid, offer=oid, status="已补位",
-                 invited_at=offer["invited_at"], replied_at=sent,
-                 reply_wait_minutes=minutes(offer["invited_at"], sent) if offer["invited_at"] else None,
+                 source=VOLUNTEER if registration else "接受邀约",
+                 invited_at=offer["invited_at"] if offer else None, replied_at=sent,
+                 reply_wait_minutes=minutes(offer["invited_at"], sent) if offer and offer["invited_at"] else None,
                  audit=[dict(kind=r["kind"], message=r["message"], at=r["at"], data=json.loads(r["data"])) for r in
                         rows(db, "SELECT * FROM audit WHERE case_id=? ORDER BY seq", (cid,))])
+    if registration:
+        order.update(registered_at=registration["registered_at"], volunteer_message=registration["message"])
     db.execute("UPDATE cases SET status='已补位',order_json=? WHERE id=?", (dump(order), cid))
     log(db, cid, mid, "提交排班变更单", dict(shift=new_id, offer=oid, rule=policy["version"], pay=result["pay"], delta=delta))
-    if automatic:
-        log(db, cid, mid, "主动顶班落实", dict(employee=sender, offer=oid))
-    report_change(db, case, order, automatic)
+    report_change(db, case, order, bool(registration))
     refresh_volunteers(db, mid)
 
 
@@ -544,10 +568,7 @@ def report_change(db, case, order, automatic):
             f"班段总工时 · {hours(total)}（员工工时合计）", chat=MANAGER_CHAT)
 
 
-def accepts_window(db, offer_id, text, sent):
-    offer = one(db, "SELECT case_id FROM offers WHERE id=?", (offer_id,))
-    case = one(db, "SELECT * FROM cases WHERE id=?", (offer["case_id"],))
-    window = case_window(db, case)
+def accepts_window(window, text, sent):
     try:
         days = dates_in(text, sent)
     except (ValueError, OverflowError):
@@ -586,8 +607,15 @@ def act(db, msg, parsed, target=None):
             say(db, f"{label(window['start'], window['end'])} 在岗安排：{people or '暂无人员'}。", chat=msg["chat"])
         else:
             say(db, "当前时钟之后暂无演示班次。", chat=msg["chat"])
-    elif intent == "主动顶班" and sender != "manager":
-        volunteer(db, sender, mid, target)
+    elif intent in (VOLUNTEER, "主动顶班") and sender != "manager":
+        candidates = [window for window in bind.get("volunteer_cases", [])
+                      if (target is None or target == window["id"]) and accepts_window(window, body, sent)]
+        if len(candidates) > 1:
+            say(db, f"@{name(db, sender)} 有多个待补班段，请注明日期和起止时间，或点击具体缺口的「主动顶班」按钮。")
+        elif not candidates or candidates[0] not in live["volunteer_cases"]:
+            say(db, f"@{name(db, sender)} 未找到与你的时段匹配且仍可报名的缺口，请核对最新邀约。")
+        else:
+            register_volunteer(db, candidates[0], sender, mid, sent)
     elif intent == "申请请假" and sender != "manager" and same_leave:
         start_leave(db, sender, mid, live, sent, body, reason)
     elif intent == WITHDRAW and sender != "manager" and same_withdrawal:
@@ -616,7 +644,9 @@ def act(db, msg, parsed, target=None):
             confirm_leave(db, one(db, "SELECT * FROM cases WHERE id=?", (live["leaves"][0],)), mid)
     elif intent in ("接受邀约", "拒绝邀约") and len(bind["offers"]) == 1 and bind["offers"] == live["offers"] and target in (None, live["offers"][0]):
         offer_id = live["offers"][0]
-        if intent == "接受邀约" and not accepts_window(db, offer_id, body, sent):
+        window = one(db, """SELECT s.start,s.end FROM offers o JOIN cases c ON c.id=o.case_id
+                            JOIN shifts s ON s.id=c.shift WHERE o.id=?""", (offer_id,))
+        if intent == "接受邀约" and not accepts_window(window, body, sent):
             say(db, "请核对邀约时段。需要能覆盖该待补时段，才能确认接班。")
         else:
             db.execute("DELETE FROM leave_questions WHERE employee=? AND kind='purpose'", (sender,))

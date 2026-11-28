@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,case_id TEXT REFERENCES ca
     invited_at TEXT,replied_at TEXT,expires_at TEXT,closed_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_offer ON offers(case_id) WHERE status='待回复';
 CREATE TABLE IF NOT EXISTS volunteers(case_id TEXT REFERENCES cases,employee TEXT REFERENCES employees,status TEXT,
+    message TEXT NOT NULL DEFAULT '',registered_at TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(case_id,employee));
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,case_id TEXT UNIQUE REFERENCES cases,status TEXT);
 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,chat TEXT,sender TEXT,sent TEXT,text TEXT,status TEXT,
@@ -161,6 +162,17 @@ def initialize(path):
         question_columns = {row["name"] for row in db.execute("PRAGMA table_info(leave_questions)")}
         if "kind" not in question_columns:
             db.execute("ALTER TABLE leave_questions ADD COLUMN kind TEXT NOT NULL DEFAULT 'date'")
+        volunteer_columns = {row["name"] for row in db.execute("PRAGMA table_info(volunteers)")}
+        for column in ("message", "registered_at", "reason"):
+            if column not in volunteer_columns:
+                db.execute(f"ALTER TABLE volunteers ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        for entry in rows(db, "SELECT case_id,employee FROM volunteers WHERE registered_at=''"):
+            for event in rows(db, "SELECT message,at,data FROM audit WHERE case_id=? AND kind='主动顶班报名' ORDER BY seq DESC",
+                              (entry["case_id"],)):
+                if json.loads(event["data"]).get("employee") == entry["employee"]:
+                    db.execute("UPDATE volunteers SET message=?,registered_at=? WHERE case_id=? AND employee=?",
+                               (event["message"], event["at"], entry["case_id"], entry["employee"]))
+                    break
         db.execute("UPDATE messages SET status='待重试',attempt='' WHERE status='处理中'")
         db.execute("""UPDATE messages SET chat=? WHERE chat=? AND (sender='manager' OR
                       (sender='agent' AND (text LIKE '已由%接班，周工时为%' OR text LIKE '%已提交跨店借调申请。'

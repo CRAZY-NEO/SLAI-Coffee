@@ -14,7 +14,8 @@ def current_case(db, names, window):
     for case in cases:
         if case["employee"] in names or any(
             offer["employee"] in names
-            for offer in rows(db, "SELECT employee FROM offers WHERE case_id=?", (case["id"],))
+            for offer in rows(db, """SELECT employee FROM offers WHERE case_id=?
+                                    UNION SELECT employee FROM volunteers WHERE case_id=?""", (case["id"], case["id"]))
         ):
             return case
     if names:
@@ -67,6 +68,10 @@ def facts_for(db, question, sender):
         for offer in rows(db, """SELECT employee,status,invited_at,expires_at,replied_at,closed_at,reason
                                  FROM offers WHERE case_id=? ORDER BY rowid""", (cid,))
     ]
+    record["自愿报名"] = [
+        {"姓名": names[item["employee"]], "状态": item["status"], "说明": item["reason"]}
+        for item in rows(db, "SELECT employee,status,reason FROM volunteers WHERE case_id=? ORDER BY rowid", (cid,))
+    ]
     ranked = one(db, """SELECT data FROM audit WHERE case_id=? AND kind IN ('候选筛选','提交前复核')
                         ORDER BY seq DESC LIMIT 1""", (cid,))
     entries = json.loads(ranked["data"])["ranking"] if ranked else []
@@ -82,6 +87,7 @@ def facts_for(db, question, sender):
         replacement = order["replacement"]
         record["已确认替补"] = {
             "姓名": order["new_name"],
+            "来源": order.get("source", "接受邀约"),
             "原周工时": hours(replacement["before"]),
             "补后周工时": hours(replacement["after"]),
             "加班": hours(replacement["overtime"]),
@@ -122,7 +128,8 @@ def local_explanation(facts, question):
     lines = []
     replacement = case.get("已确认替补")
     if replacement:
-        lines.append(f"{replacement['姓名']}已确认接班并通过资质、空闲和冲突复核，"
+        assignment = "自愿报名后按候补顺位接班" if replacement["来源"] == "自愿补班" else "已确认接班"
+        lines.append(f"{replacement['姓名']}{assignment}并通过资质、空闲和冲突复核，"
                      f"补班后周工时为 {replacement['补后周工时']}，"
                      f"岗位补班工资为 {replacement['工资']}。")
     else:
@@ -136,6 +143,10 @@ def local_explanation(facts, question):
                 timing = f"，截止到 {deadline[11:16]}" if deadline else ""
                 lines.append(f"系统正在等{offer['姓名']}回复{timing}。")
     focus = facts["询问对象"]
+    for registration in case.get("自愿报名", []):
+        if registration["姓名"] in focus:
+            detail = registration["说明"] or "按候补顺位等待复核"
+            lines.append(f"{registration['姓名']}的自愿报名状态为「{registration['状态']}」，{detail}。")
     for candidate in case["候补校验"]:
         if candidate["姓名"] in focus and candidate["未通过原因"]:
             lines.append(f"{candidate['姓名']}未入选，原因是{'、'.join(candidate['未通过原因'])}。")
