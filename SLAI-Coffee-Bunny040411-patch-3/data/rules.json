@@ -1,0 +1,7 @@
+{
+  "store": "SLAI-Coffee 演示门店",
+  "demo_now": "2026-11-27T19:00",
+  "peak_staffing": {"senior": 1, "part_time": 2},
+  "weekly_max_minutes": {"full_time": 2400, "part_time": 1440},
+  "max_cover_cost_increase_cents": 3000
+}
