@@ -5,11 +5,12 @@ from uuid import uuid4
 
 import streamlit as st
 
-from group_chat import BOT, GroupChat, shift_label
+from group_chat import BOT, GROUP, MANAGER, GroupChat, shift_label
+from model_api import OPENAI_MODEL, OPENAI_URL, ModelSettings
 from scheduler import APPROVAL_PLANS, ROLES, STATUSES, Scheduler, demo_database
 
 
-INVITATIONS = {"pending": "等待回复", "accepted": "已同意", "declined": "已拒绝", "invalid": "已失效"}
+INVITATIONS = {"pending": "等待回复", "accepted": "已同意", "declined": "已拒绝", "invalid": "已失效", "expired": "超时未回复"}
 LOCAL_TIME = timezone(timedelta(hours=8))
 
 
@@ -26,6 +27,7 @@ def rows(team, weekly=None):
     return [
         {
             "岗位": ROLES[person["role"]], "员工": person["name"] or "待补班",
+            "时段": shift_label(person).split(" · ")[-1] if "start" in person else "—",
             **({"本周已排": f"{weekly[person['employee_id']] / 60:g} 小时" if person["employee_id"] else "—"}
                if weekly is not None else {}),
             "班段成本": money(person["cost_cents"]),
@@ -41,9 +43,12 @@ def table(data):
 def show_roster(state):
     board = state["board"]
     current = board["current"]
-    missing = [ROLES[row["role"]] for row in current["team"] if row["employee_id"] is None]
+    if not state["shift_id"]:
+        st.caption("暂无后续演示班次，可选择历史班次。")
+        return
+    missing = [ROLES[role] for role, required in state["staffing"].items() if board["coverage"][role] < required]
     if missing:
-        st.warning(f"缺 {len(missing)} 人 · {'、'.join(missing)}")
+        st.warning(f"存在缺岗时段 · {'、'.join(missing)}")
     else:
         st.success("人员配置齐全")
     table(rows(current["team"], board["weekly"]))
@@ -59,8 +64,9 @@ def show_cases(state):
         person = state["people"][item["departed"]]
         title = f"#{item['id']} · {person} · {ROLES[item['role']]} · {STATUSES[item['status']]}"
         with st.expander(title):
+            st.caption(f"缺岗时段 · {shift_label(item)}")
             if item["status"] == "manager":
-                st.caption("请切换到店长身份在群内审批。")
+                st.caption("请在店长会话处理借调审批。")
             if item["approved_plan"]:
                 plan = APPROVAL_PLANS[item["approved_plan"]]
                 st.info(f"已审批 · {plan['title']}")
@@ -74,9 +80,13 @@ def show_cases(state):
             if item["invitations"]:
                 table([
                     {"邀约": state["people"][row["employee_id"]], "状态": INVITATIONS[row["status"]],
+                     "截止": (row["expires_at"] or "—").replace("T", " "),
                      "说明": row["note"] or "—"}
                     for row in item["invitations"]
                 ])
+            queued = [state["people"][row["employee_id"]] for row in item["volunteers"] if row["status"] == "queued"]
+            if queued:
+                st.caption(f"主动顶班已排队 · {'、'.join(queued)}")
 
 
 def show_orders(state):
@@ -87,6 +97,10 @@ def show_orders(state):
         before, after = order["before"], order["after"]
         st.markdown(f"**#{order['vacancy_id']} · {ROLES[order['role']]}**")
         st.caption(f"班段人工成本 {money(before['cost_cents'])} → {money(after['cost_cents'])}")
+        if order.get("invited_at"):
+            timing = (f"自动补位 {order['replied_at'].replace('T', ' ')}" if order.get("source") == "volunteer"
+                      else f"等待 {order['reply_wait_minutes']} 分钟")
+            st.caption(f"补位时段 · {shift_label(order)} · {timing}")
         table([
             {"员工": row["name"], "调整前周工时": f"{row['before'] / 60:g} 小时",
              "调整后周工时": f"{row['after'] / 60:g} 小时"}
@@ -123,22 +137,39 @@ def show_messages(messages, people):
             st.text(msg["text"])
 
 
-def show_group(chat, state, demo_id):
-    st.subheader("门店工作群")
+def show_conversation(chat, state, demo_id):
+    channel = state["chat"]["channel"]
     actor_key = f"speaker_{demo_id}"
-    sender = st.selectbox("模拟发言身份", list(state["people"]), format_func=state["people"].__getitem__, key=actor_key)
+    if channel == MANAGER:
+        sender = MANAGER
+        st.caption("以店长身份发言")
+    else:
+        model = state["model"]
+        st.caption(f"请假解析 · {model['name']}" if model["enabled"] else "请假解析 · 离线")
+        if st.session_state.get(actor_key) == MANAGER:
+            del st.session_state[actor_key]
+        sender = st.selectbox(
+            "模拟发言身份", list(state["chat"]["actions"]), format_func=state["people"].__getitem__, key=actor_key,
+        )
+        if state["chat"]["manager_waiting"]:
+            st.caption("店长会话有待审批消息。")
     messages = state["chat"]["messages"]
     if not messages:
-        with st.chat_message("assistant"):
-            st.text("请在群里说明请假日期和时段，或以受邀人身份回复整班邀约。")
+        st.caption(
+            "排班助手会在这里发送最终班表、成本工时分析和借调通知。"
+            if channel == MANAGER else "可以在群里请假、回复邀约，或在另有员工受邀时主动顶班。"
+        )
     if len(messages) > 6:
-        with st.expander("更早的群消息"):
+        with st.expander("更早的消息"):
             show_messages(messages[:-6], state["people"])
     show_messages(messages[-6:], state["people"])
 
     def send(**fields):
         try:
-            destination = chat.send(sender_id=sender, request_id=uuid4().hex, shift_id=state["shift_id"], **fields)
+            destination = chat.send(
+                sender_id=sender, request_id=uuid4().hex, shift_id=state["shift_id"], channel=channel,
+                generation=state["generation"], **fields,
+            )
         except ValueError as exc:
             st.warning(str(exc))
             return
@@ -147,17 +178,90 @@ def show_group(chat, state, demo_id):
 
     with st.container(horizontal=True):
         for item in state["chat"]["actions"][sender]:
-            if st.button(item["label"], help=item["detail"], key=f"{sender}_{item['action']}_{item['target']}"):
+            key = f"{demo_id}_{state['generation']}_{sender}_{item['action']}_{item['target']}"
+            if st.button(item["label"], help=item["detail"], key=key):
                 send(action=item["action"], target=item["target"])
         waiting = state["chat"]["waiting_members"]
         if waiting and sender not in waiting:
             member = waiting[0]
             st.button(f"切换为{state['people'][member]}", on_click=st.session_state.__setitem__, args=(actor_key, member))
-        if state["chat"]["manager_waiting"] and sender != "manager":
-            st.button("切换为店长", on_click=st.session_state.__setitem__, args=(actor_key, "manager"))
-    text = st.chat_input("输入群消息，例如：明早来不了", max_chars=500)
+    prompt = "例如「查班表」或「批准借调」" if channel == MANAGER else "例如「明早九点到十一点请假」"
+    text = st.chat_input(prompt, max_chars=500, key=f"composer_{channel}_{demo_id}_{state['generation']}")
     if text:
         send(text=text)
+
+
+def show_model_settings(chat):
+    with st.expander("模型设置"):
+        config = chat.model_settings.public()
+        st.caption("测试会验证「我明早要请假」这类自然语言消息。启用后，请假文本会发送到所填的服务。")
+        with st.form("model_settings", clear_on_submit=True):
+            endpoint = st.text_input("API 地址", value=config["endpoint"] or OPENAI_URL, max_chars=1000)
+            name = st.text_input("模型名", value=config["name"] or OPENAI_MODEL, max_chars=200)
+            key = st.text_input("API Key（如服务需要）", type="password", max_chars=2048)
+            if st.form_submit_button("测试并启用", type="primary"):
+                try:
+                    config = chat.configure_model({
+                        "mode": "online", "endpoint": endpoint, "name": name, "api_key": key,
+                    })
+                    st.success("连接测试通过，模型解析已启用。")
+                except ValueError as exc:
+                    st.error(str(exc))
+        if config["enabled"] and st.button("切回离线"):
+            config = chat.configure_model({"mode": "offline"})
+        st.caption(f"当前模式 · {config['name']}" if config["enabled"] else "当前模式 · 离线解析")
+
+
+@st.dialog("重置当前案例？", dismissible=False)
+def confirm_reset(chat, pending_key, shift_key):
+    st.write("清空工作群和店长会话、请假、邀约、顶班、审批、变更单及日志。班表和演示时间将恢复初始值。")
+    with st.container(horizontal=True):
+        if st.button("取消"):
+            st.session_state.pop(pending_key, None)
+            st.rerun()
+        if st.button("清空并重置", type="primary"):
+            try:
+                chat.reset_case(confirmed=True, generation=st.session_state[pending_key])
+            except ValueError as exc:
+                st.error(str(exc))
+                return
+            st.session_state.pop(shift_key, None)
+            st.session_state.pop(pending_key, None)
+            st.session_state.pop("chat_destination", None)
+            st.session_state["case_reset"] = True
+            st.rerun()
+
+
+def show_clock(chat, now, generation, shift_key):
+    pending_key = f"pending_reset_{shift_key}"
+
+    def advance(**fields):
+        try:
+            chat.advance_clock({**fields, "expected": now}, generation=generation)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        st.session_state.pop(shift_key, None)
+        st.rerun()
+
+    with st.container(horizontal=True):
+        for minutes in (1, 5, 15):
+            if st.button(f"+{minutes} 分钟", key=f"clock_{generation}_{minutes}"):
+                advance(minutes=minutes)
+        if st.button("重置案例", key=f"reset_{generation}"):
+            st.session_state[pending_key] = generation
+    if pending_key in st.session_state:
+        confirm_reset(chat, pending_key, shift_key)
+    with st.expander("指定时间"):
+        active = chat.agent.active_shift(now)
+        if active:
+            before = (datetime.fromisoformat(active["start"]) - timedelta(minutes=15)).isoformat(timespec="minutes")
+            if st.button("到开班前 15 分钟", disabled=before <= now):
+                advance(at=before)
+        with st.form("clock_form"):
+            target = st.text_input("指定门店时间", placeholder="2026-11-28 07:45")
+            if st.form_submit_button("推进到此时间"):
+                advance(at=target.strip().replace(" ", "T"))
 
 
 def main():
@@ -165,29 +269,43 @@ def main():
     demo_id = st.query_params.get("demo", "default")
     if not re.fullmatch(r"default|[0-9a-f]{32}", demo_id):
         demo_id = "default"
-    chat = GroupChat(Scheduler(demo_database(demo_id)), model_mode="auto")
+    if "slai_model_settings" not in st.session_state:
+        st.session_state.slai_model_settings = ModelSettings.from_environment()
+    chat = GroupChat(Scheduler(demo_database(demo_id)), model_settings=st.session_state.slai_model_settings)
 
+    now, generation = chat.agent.clock()
+    shift_key = f"shift_{demo_id}"
     st.title("SLAI-Coffee 排班工作台")
-    st.caption(f"模拟门店 · 演示时间 {chat.agent.rules['demo_now'].replace('T', ' ')}")
+    st.caption(f"模拟门店 · 演示时间 {now.replace('T', ' ')}")
+    if st.session_state.pop("case_reset", False):
+        st.success("案例已重置，已恢复初始班表和时间。")
+    show_clock(chat, now, generation, shift_key)
     with st.sidebar:
+        show_model_settings(chat)
         st.subheader("演示")
         if st.button("开启新演示"):
             st.query_params["demo"] = uuid4().hex
             st.rerun()
         st.caption("新演示从基础班表开始。之前的群消息和班表仍保存在原演示链接。")
-        st.markdown("1. 林岚发「发烧了，明早来不了」并确认\n2. 切换到周楠或陈曦回复邀约\n3. 在工作台查看班表与变更单")
+        st.markdown("1. 林岚发「发烧了，明早来不了」并确认\n2. 切换到陈曦主动顶班，再让周楠拒绝\n3. 在店长会话查看班表与成本工时")
 
-    channel, desk = st.columns([1.12, 1], gap="large")
+    conversation, desk = st.columns([1.12, 1], gap="large")
+    with conversation:
+        channel = st.radio(
+            "选择排班会话", (GROUP, MANAGER), horizontal=True, label_visibility="collapsed",
+            format_func={GROUP: "门店工作群", MANAGER: "店长会话"}.__getitem__, key=f"channel_{demo_id}",
+        )
     with desk:
         st.subheader("排班工作台")
-        shift_key = f"shift_{demo_id}"
         if destination := st.session_state.pop("chat_destination", None):
             st.session_state[shift_key] = destination
         shift = st.selectbox(
-            "高峰班段", [row["id"] for row in chat.agent.peaks],
-            format_func=lambda key: shift_label(chat.get_shift(key)), key=shift_key,
+            "高峰班段", ["", *[row["id"] for row in chat.agent.peaks]],
+            format_func=lambda key: shift_label(chat.get_shift(key)) if key else "随演示时间", key=shift_key,
         )
-        state = chat.state(shift)
+        state = chat.state(shift or None, channel=channel)
+        if state["shift_id"]:
+            st.caption(shift_label(chat.get_shift(state["shift_id"])))
         roster, cases, orders, log = st.tabs(["班表", "补位进度", "变更单", "日志"])
         with roster:
             show_roster(state)
@@ -197,8 +315,8 @@ def main():
             show_orders(state)
         with log:
             show_audit(state)
-    with channel:
-        show_group(chat, state, demo_id)
+    with conversation:
+        show_conversation(chat, state, demo_id)
 
 
 if __name__ == "__main__":

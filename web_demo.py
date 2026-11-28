@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from group_chat import GroupChat
+from group_chat import GROUP, MANAGER, GroupChat
 from scheduler import ROOT, Scheduler, demo_database
 
 
@@ -49,9 +49,11 @@ class DemoHandler(BaseHTTPRequestHandler):
             return
         url = urlsplit(self.path)
         if url.path == "/api/state":
-            shift_id = parse_qs(url.query).get("shift", [None])[0]
+            query = parse_qs(url.query)
+            shift_id = query.get("shift", [None])[0]
+            channel = query.get("channel", [GROUP])[0]
             try:
-                self.send_json(HTTPStatus.OK, self.server.chat.state(shift_id))
+                self.send_json(HTTPStatus.OK, self.server.chat.state(shift_id, channel=channel))
             except ValueError as exc:
                 self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except sqlite3.Error:
@@ -66,7 +68,7 @@ class DemoHandler(BaseHTTPRequestHandler):
         if not self.local_request():
             self.send_error(HTTPStatus.FORBIDDEN)
             return
-        if self.path != "/api/message":
+        if self.path not in ("/api/message", "/api/model", "/api/clock", "/api/reset"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         if self.headers.get_content_type() != "application/json":
@@ -84,11 +86,29 @@ class DemoHandler(BaseHTTPRequestHandler):
             return
         chat = self.server.chat
         try:
+            if self.path == "/api/model":
+                self.send_json(HTTPStatus.OK, chat.configure_model(data))
+                return
+            if self.path in ("/api/clock", "/api/reset"):
+                channel = data.pop("channel", GROUP)
+                if channel not in (GROUP, MANAGER):
+                    raise ValueError("请选择有效会话。")
+                generation = data.pop("generation", None)
+                if self.path == "/api/reset":
+                    if set(data) != {"confirmed"}:
+                        raise ValueError("请先确认清空当前案例。")
+                    chat.reset_case(confirmed=data["confirmed"], generation=generation)
+                else:
+                    chat.advance_clock(data, generation=generation)
+                self.send_json(HTTPStatus.OK, chat.state(channel=channel))
+                return
             shift_id = chat.send(
                 sender_id=data.get("sender_id"), request_id=data.get("request_id"), shift_id=data.get("shift_id"),
                 text=data.get("text", ""), action=data.get("action"), target=data.get("target"),
+                channel=data.get("channel"), generation=data.get("generation"),
             )
-            self.send_json(HTTPStatus.OK, chat.state(shift_id))
+            channel = MANAGER if data["sender_id"] == MANAGER else GROUP
+            self.send_json(HTTPStatus.OK, chat.state(shift_id, channel=channel))
         except ValueError as exc:
             self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except sqlite3.Error:

@@ -88,7 +88,7 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(self.latest_case()["status"], "manager")
 
     def test_local_intake_requires_one_matching_whole_shift(self):
-        with patch.dict(os.environ, {"SLAI_MODEL_URL": ""}):
+        with patch.dict(os.environ, {"SLAI_MODEL_URL": "", "OPENAI_API_KEY": ""}):
             self.assertEqual(parse_leave(self.agent, "林岚2026-11-28 08:00–12:00请假")[:2], (SHIFT, "E01"))
             with self.assertRaises(ValueError):
                 parse_leave(self.agent, "林岚明早 8 点到 11 点请假")
@@ -132,14 +132,14 @@ class DemoTests(unittest.TestCase):
         payload = {"choices": [{"message": {"content": json.dumps(result)}}]}
         with patch.dict(os.environ, {"SLAI_MODEL_URL": "https://example.invalid/chat/completions",
                                      "SLAI_MODEL_NAME": "demo", "SLAI_MODEL_API_KEY": ""}), patch(
-            "intake.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())
+            "model_api._open", return_value=io.BytesIO(json.dumps(payload).encode())
         ):
             self.assertEqual(parse_leave(self.agent, "陈曦来不了")[:2], (SHIFT, "E03"))
         self.assertEqual(self.agent.board(SHIFT)["cases"], [])
 
     def test_model_check_requires_provider_success_without_local_fallback(self):
         env = {"SLAI_MODEL_URL": "https://example.invalid/chat/completions", "SLAI_MODEL_NAME": "demo"}
-        with patch.dict(os.environ, env), patch("intake.urlopen", side_effect=OSError) as provider:
+        with patch.dict(os.environ, env), patch("model_api._open", side_effect=OSError) as provider:
             with self.assertRaisesRegex(ValueError, "模型未能解析"):
                 check_model(self.agent)
         provider.assert_called_once()

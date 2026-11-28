@@ -1,9 +1,8 @@
-import json
-import os
 import re
 import unicodedata
 from datetime import date, datetime, timedelta
-from urllib.request import Request, urlopen
+
+from model_api import ModelConfig, request_json
 
 
 _CHINESE_DIGITS = "零〇一二两三四五六七八九十"
@@ -13,7 +12,20 @@ _CLOCK = re.compile(
     rf"(?<![\d{_CHINESE_DIGITS}])({_TIME_NUMBER})\s*[点时時](?:\s*(半|{_TIME_NUMBER}\s*分))?"
 )
 _RANGE_JOIN = re.compile(r"\s*(?:到|至|[-–—~～])\s*")
+_PM = re.compile(r"下午|午后|傍晚|今晚|明晚|晚上|晚班")
 _WEEKDAY = re.compile(r"(?:(上|下|本|这)(?:个)?)?(?:周|星期)([一二三四五六日天])")
+_DATE_REPLY = re.compile(
+    r"(?:是|就)?\s*(?:\d{4}-\d{2}-\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}(?:日|号)|"
+    r"今天|今日|今早|今晚|明天|明日|明早|明晚|后天|(?:上|本|这|下)?(?:周|星期)[一二三四五六日天])"
+    r"(?:那天|上午|下午|早班|晚班)?[。.!！]?"
+)
+_PARTIAL_LEAVE = re.compile(r"半班|半天|部分时段|晚到|迟到|早退|以后|之后|之前|只(?:能|请)")
+
+def is_date_reply(text):
+    return _DATE_REPLY.fullmatch(unicodedata.normalize("NFKC", text.strip())) is not None
+
+def mentioned_dates(text, now):
+    return _date_candidates(unicodedata.normalize("NFKC", text), datetime.fromisoformat(now).date())
 
 
 def _employee_id(agent, text, selected=None, extracted=None):
@@ -79,12 +91,14 @@ def _time_range(text):
         return None
     if len(clocks) != 2 or not _RANGE_JOIN.fullmatch(text[clocks[0].end():clocks[1].start()]):
         raise ValueError("请写出完整起止时间，例如 08:00–12:00。")
-    return tuple(_clock_time(clock) for clock in clocks)
+    return tuple(_clock_time(clock, afternoon=bool(_PM.search(text[:clock.start()]))) for clock in clocks)
 
 
-def _clock_time(clock):
+def _clock_time(clock, *, afternoon=False):
     clock_hour, minute, word_hour, chinese = clock.groups()
     hour = _time_number(clock_hour or word_hour)
+    if word_hour and afternoon and 1 <= hour < 12:
+        hour += 12
     mins = 30 if chinese == "半" else _time_number(minute or (chinese or "0").removesuffix("分").strip())
     if hour > 23 or mins > 59:
         raise ValueError("请使用有效的 24 小时制时间。")
@@ -105,31 +119,32 @@ def _same_period(shift, period):
     hour = int(shift["start"][11:13])
     return period is None or {
         "morning": hour < 12, "afternoon": 12 <= hour < 18,
-        "evening": hour >= 18, "later": hour >= 12,
+        "evening": hour >= 16, "later": hour >= 12,
     }.get(period, False)
 
 
-def _match_shift(agent, day, time_range=None, period=None):
-    if not time_range and period not in ("morning", "afternoon", "evening", "later"):
+def _match_shift(agent, day, time_range=None, period=None, *, allow_partial=False):
+    if not allow_partial and not time_range and period not in ("morning", "afternoon", "evening", "later"):
         raise ValueError("请补充早班、晚班或完整起止时间。")
     shifts = [
         row["id"] for row in agent.peaks
         if row["start"][:10] == day and _same_period(row, period)
-        and (not time_range or (row["start"][11:16], row["end"][11:16]) == tuple(time_range))
+        and (not time_range or (row["start"][11:16], row["end"][11:16]) == tuple(time_range)
+             or (allow_partial and row["start"][11:16] <= time_range[0] < time_range[1] <= row["end"][11:16]))
     ]
     if len(shifts) != 1:
-        raise ValueError("无法唯一匹配完整高峰班段，请核对时段或按班段登记。")
+        raise ValueError("无法唯一匹配高峰班次，请核对日期和起止时间。")
     return shifts[0]
 
 
-def validate_mentioned_shift(agent, message, shift, *, allow_start_only=False, require_date=False):
+def validate_mentioned_shift(agent, message, shift, *, allow_start_only=False, require_date=False, now=None):
     """Any date or time stated in a chat reply must match the complete shift."""
     text = unicodedata.normalize("NFKC", message)
-    reference = datetime.fromisoformat(agent.rules["demo_now"]).date()
+    reference = datetime.fromisoformat(now or agent.now()).date()
     days = _date_candidates(text, reference)
     clocks = list(_CLOCK.finditer(text))
     if allow_start_only and len(clocks) == 1:
-        same_hours = _clock_time(clocks[0]) == shift["start"][11:16]
+        same_hours = _clock_time(clocks[0], afternoon=bool(_PM.search(text[:clocks[0].start()]))) == shift["start"][11:16]
     else:
         times = _time_range(text)
         same_hours = not times or times == (shift["start"][11:16], shift["end"][11:16])
@@ -138,79 +153,120 @@ def validate_mentioned_shift(agent, message, shift, *, allow_start_only=False, r
         raise ValueError("消息中的日期或时段与待处理班次不一致。")
 
 
-def _local_event(agent, text, selected):
+def leave_window(shift, message):
+    text = unicodedata.normalize("NFKC", message)
+    times = _time_range(text)
+    if times is None:
+        if _PARTIAL_LEAVE.search(text):
+            raise ValueError("请写出请假的起止时间，例如「09:00–11:00」。")
+        return shift["start"], shift["end"]
+    start, end = (f"{shift['start'][:10]}T{point}" for point in times)
+    if not shift["start"] <= start < end <= shift["end"]:
+        raise ValueError("请假起止时间必须在同一个高峰班次内。")
+    return start, end
+
+
+def _local_event(agent, text, selected, now, allow_partial):
     if "取消请假" in text or not any(word in text for word in ("请假", "来不了", "不能上班", "无法到岗", "撑不住")):
         raise ValueError("请写清请假意图，或按班段登记。")
     employee = _employee_id(agent, text, selected)
-    reference = datetime.fromisoformat(agent.rules["demo_now"]).date()
-    return _match_shift(agent, _dates(text, reference), _time_range(text), _period(text)), employee
+    reference = datetime.fromisoformat(now).date()
+    return _match_shift(agent, _dates(text, reference), _time_range(text), _period(text),
+                        allow_partial=allow_partial), employee
 
 
-def parse_leave(agent, message, employee_id=None, *, model_mode="auto"):
+def parse_leave(agent, message, employee_id=None, *, model_mode="auto", model_config=None, on_model_failure=None,
+                now=None, allow_partial=False):
     """Resolve an employee and shift for manager review."""
     text = unicodedata.normalize("NFKC", message.strip())
     if not text or len(text) > 500:
         raise ValueError("请输入 1 至 500 字的请假消息。")
-    endpoint = os.environ.get("SLAI_MODEL_URL")
-    model = os.environ.get("SLAI_MODEL_NAME")
-    if model_mode == "required" and not (endpoint and model):
-        raise ValueError("请先设置 SLAI_MODEL_URL 和 SLAI_MODEL_NAME。")
-    if model_mode != "local" and endpoint and model:
+    now = now or agent.now()
+    if model_mode != "local":
         try:
-            return _model_event(agent, text, employee_id, endpoint, model)
-        except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+            config = model_config or ModelConfig.from_environment()
+            if config:
+                return _model_event(agent, text, employee_id, config, now, allow_partial)
+        except ValueError as exc:
             if model_mode == "required":
-                raise ValueError("模型未能解析到有效班次，请检查模型配置与返回内容。") from exc
-            return (*_local_event(agent, text, employee_id), "模型未返回可用结果，已用本地规则识别。请核对后提交。")
-    return (*_local_event(agent, text, employee_id), "本地规则已识别，请核对后提交。")
+                raise ValueError(f"模型未能解析到有效班次：{exc}") from None
+            if on_model_failure:
+                on_model_failure(str(exc))
+            return (*_local_event(agent, text, employee_id, now, allow_partial), "模型未返回可用结果，已用本地规则识别。请核对后提交。")
+        if model_mode == "required":
+            raise ValueError("请先设置 SLAI_MODEL_URL 和 SLAI_MODEL_NAME。")
+    return (*_local_event(agent, text, employee_id, now, allow_partial), "本地规则已识别，请核对后提交。")
 
 
 def prepare_leave(agent, message, employee_id, *, shift_id=None, model_mode="auto"):
+    window = None
     if shift_id is None:
-        shift_id, employee_id, summary = parse_leave(agent, message, employee_id, model_mode=model_mode)
+        shift_id, employee_id, summary = parse_leave(agent, message, employee_id, model_mode=model_mode, allow_partial=True)
+        window = leave_window(agent.shifts[shift_id], message)
     else:
         summary = "已按所选班段预览，请核对后提交。"
-    return {**agent.preview_leave(shift_id, employee_id), "message": message, "summary": summary}
+    return {**agent.preview_leave(shift_id, employee_id, window=window), "message": message, "summary": summary}
 
 
 def confirm_leave(agent, preview):
     return agent.record_leave(
         preview["shift_id"], preview["employee_id"], preview["message"], expected_slots=preview["expected_slots"],
+        window=(preview["start"], preview["end"]),
     )
 
 
-def _model_event(agent, text, employee_id, endpoint, model):
+def _model_event(agent, text, employee_id, config, now, allow_partial):
     selected = agent.employees.get(employee_id) if employee_id is not None else None
-    names = "、".join(row["name"] for row in agent.employees.values())
+    shift_options = "\n".join(f"{row['id']} {row['start']} 至 {row['end']}" for row in agent.peaks)
+    time_rule = ("部分时段的起止必须包含在同一个班次内，返回所属班次的 shift_id。"
+                 if allow_partial else "如果给出起止时间，必须与所选整班完全匹配。")
     instructions = (
-        "只从用户消息提取一条请假事件，输出纯 JSON。字段为 employee_name、date、start、end、period。"
-        "date 用 YYYY-MM-DD，start 和 end 用 YYYY-MM-DDTHH:MM。"
-        "短句只有时段时，将起止置空，period 使用 morning、afternoon 或 evening。"
-        "信息不明确、涉及多人或不是请假时返回空对象。"
-        f"演示时间为 {agent.rules['demo_now']}，员工名单为 {names}。"
+        "从用户消息识别一条请假，输出 JSON，字段为 shift_id 和 employee_name。"
+        f"门店当前时间是 {now}。明早指下一日的上午班。"
+        "如果恰好有一个班符合日期和时段，就填写该班的 shift_id。"
+        f"{time_rule}"
+        "班次不明确、跨班、涉及多人或不是请假时，shift_id 填 null。"
+        "employee_name 填请假员工姓名，无法确认时填 null。"
+        f"唯一可选班次如下：\n{shift_options}"
     )
     if selected:
-        instructions += f"店长已选择员工 {selected['name']}；消息未提姓名时可沿用。"
-    payload = {
-        "model": model,
-        "messages": [{"role": "system", "content": instructions}, {"role": "user", "content": text}],
+        instructions += f"\n模拟发言人是 {selected['name']}。消息未提姓名时用这个名字。"
+    schema = {
+        "type": "object",
+        "properties": {
+            "shift_id": {"type": ["string", "null"], "enum": [row["id"] for row in agent.peaks] + [None]},
+            "employee_name": {"type": ["string", "null"]},
+        },
+        "required": ["shift_id", "employee_name"],
+        "additionalProperties": False,
     }
-    headers = {"Content-Type": "application/json"}
-    if key := os.environ.get("SLAI_MODEL_API_KEY"):
-        headers["Authorization"] = f"Bearer {key}"
-    request = Request(endpoint, json.dumps(payload).encode("utf-8"), headers)
-    with urlopen(request, timeout=8) as response:
-        data = json.loads(response.read(64_000))
-    event = json.loads(data["choices"][0]["message"]["content"])
-    if not isinstance(event, dict):
-        raise ValueError("模型未返回请假对象。")
-    employee = _employee_id(agent, text, employee_id, event.get("employee_name"))
-    start, end = event.get("start"), event.get("end")
-    if start is not None or end is not None:
-        shifts = [row["id"] for row in agent.peaks if (row["start"], row["end"]) == (start, end)]
-        if len(shifts) != 1:
-            raise ValueError("无法匹配模型返回的完整班段。")
-        shift_id = shifts[0]
+    event = request_json(config, instructions, text, schema=schema)
+    name = event.get("employee_name") or None
+    if name is not None and not isinstance(name, str):
+        raise ValueError("模型返回的员工姓名格式有误。")
+    employee = _employee_id(agent, text, employee_id, name)
+    if "shift_id" in event or config.is_openai:
+        shift_id = event.get("shift_id")
+        if not isinstance(shift_id, str) or not any(row["id"] == shift_id for row in agent.peaks):
+            raise ValueError("模型未能确定唯一的整班班次。")
     else:
-        shift_id = _match_shift(agent, event.get("date"), period=event.get("period"))
+        # Compatible services may still return the original date and time fields.
+        start, end = event.get("start"), event.get("end")
+        if start or end:
+            shifts = [row["id"] for row in agent.peaks if (row["start"], row["end"]) == (start, end)
+                      or (allow_partial and isinstance(start, str) and isinstance(end, str)
+                          and row["start"] <= start < end <= row["end"])]
+            if len(shifts) != 1:
+                raise ValueError("无法匹配模型返回的完整班段。")
+            shift_id = shifts[0]
+        elif event.get("date"):
+            times = _time_range(text) if allow_partial else None
+            shift_id = _match_shift(agent, event["date"], times, event.get("period"), allow_partial=allow_partial)
+        else:
+            raise ValueError("无法匹配模型返回的完整班段。")
+    shift = agent.shifts[shift_id]
+    if allow_partial:
+        start, end = leave_window(shift, text)
+        shift = {**shift, "start": start, "end": end}
+    validate_mentioned_shift(agent, text, shift, now=now)
     return shift_id, employee, "模型已提取请假信息，请核对后提交。"

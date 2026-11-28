@@ -1,10 +1,10 @@
 [
-  {"id": "E01", "name": "林岚", "type": "full_time", "skill": "senior", "certificate_until": "2026-12-31", "hourly_rate": 36, "available_peak_ids": ["sat-morning"]},
-  {"id": "E02", "name": "周楠", "type": "full_time", "skill": "senior", "certificate_until": "2026-12-31", "hourly_rate": 32, "available_peak_ids": ["sat-morning"]},
-  {"id": "E03", "name": "陈曦", "type": "full_time", "skill": "senior", "certificate_until": "2026-12-31", "hourly_rate": 38, "available_peak_ids": ["sat-morning"]},
-  {"id": "E04", "name": "许晨", "type": "full_time", "skill": "senior", "certificate_until": "2026-12-31", "hourly_rate": 30, "available_peak_ids": ["sat-morning"]},
-  {"id": "E05", "name": "王可", "type": "part_time", "skill": "service", "hourly_rate": 22, "available_peak_ids": ["sat-morning"]},
-  {"id": "E06", "name": "李禾", "type": "part_time", "skill": "service", "hourly_rate": 24, "available_peak_ids": ["sat-morning"]},
-  {"id": "E07", "name": "唐悦", "type": "part_time", "skill": "service", "hourly_rate": 23, "available_peak_ids": ["sat-morning"]},
-  {"id": "E08", "name": "顾安", "type": "full_time", "skill": "barista", "hourly_rate": 28, "available_peak_ids": ["sat-morning"]}
+  {"id": "E01", "name": "林岚", "type": "full_time", "skill": "senior", "certificate_until": "2026-12-31", "hourly_rate": 36, "available_peak_ids": ["sat-morning", "next-mon-morning"]},
+  {"id": "E02", "name": "周楠", "type": "full_time", "skill": "senior", "certificate_until": "2026-12-31", "hourly_rate": 32, "available_peak_ids": ["sat-morning", "next-mon-morning"]},
+  {"id": "E03", "name": "陈曦", "type": "full_time", "skill": "senior", "certificate_until": "2026-12-31", "hourly_rate": 38, "available_peak_ids": ["sat-morning", "next-mon-morning"]},
+  {"id": "E04", "name": "许晨", "type": "full_time", "skill": "senior", "certificate_until": "2026-12-31", "hourly_rate": 30, "available_peak_ids": ["sat-morning", "next-mon-morning"]},
+  {"id": "E05", "name": "王可", "type": "part_time", "skill": "service", "hourly_rate": 22, "available_peak_ids": ["sat-morning", "next-mon-morning"]},
+  {"id": "E06", "name": "李禾", "type": "part_time", "skill": "service", "hourly_rate": 24, "available_peak_ids": ["sat-morning", "next-mon-morning"]},
+  {"id": "E07", "name": "唐悦", "type": "part_time", "skill": "service", "hourly_rate": 23, "available_peak_ids": ["sat-morning", "next-mon-morning"]},
+  {"id": "E08", "name": "顾安", "type": "full_time", "skill": "barista", "hourly_rate": 28, "available_peak_ids": ["sat-morning", "next-mon-morning"]}
 ]

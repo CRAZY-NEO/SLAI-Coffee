@@ -2,6 +2,7 @@ import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from group_chat import GroupChat
 from intake import confirm_leave, prepare_leave
 from scheduler import APPROVAL_PLANS, ROLES, STATUSES, Scheduler, demo_database
 
@@ -33,12 +34,12 @@ def show_board(agent, shift_id):
     print(f"高峰班表 · {window(agent.shifts[shift_id])}")
     for person in board["current"]["team"]:
         weekly = hours(board["weekly"][person["employee_id"]]) if person["employee_id"] else "—"
-        print(f"  {ROLES[person['role']]} · {person['name'] or '缺岗'} · {weekly}")
+        print(f"  {ROLES[person['role']]} · {person['name'] or '缺岗'} · {window(person)} · {weekly}")
     print(f"班段人工成本 {money(board['current']['cost_cents'])} · {board['current']['staff_minutes'] / 60:g} 人时")
 
 
 def show_case(agent, board, case):
-    print(f"记录 #{case['id']} · {STATUSES[case['status']]} · {ROLES[case['role']]}")
+    print(f"记录 #{case['id']} · {STATUSES[case['status']]} · {ROLES[case['role']]} · {window(case)}")
     if case["note"]:
         print(f"请假消息：{case['note']}")
     print("候补顺位与依据")
@@ -52,7 +53,7 @@ def show_case(agent, board, case):
         print(f"  {row['name']} · {money(row['cost_cents'])} · 预计 {hours(row['projected_minutes'])} · {reason}")
     if case["status"] == "waiting":
         invite = pending_invitation(case)
-        print(f"当前邀请：{agent.employees[invite['employee_id']]['name']}")
+        print(f"当前邀请：{agent.employees[invite['employee_id']]['name']} · 截止 {invite['expires_at']}")
     if order := case["change_order"]:
         before, after = order["before"]["cost_cents"], order["after"]["cost_cents"]
         print(f"排班变更单 · 班段人工成本 {money(before)} → {money(after)}（{(after - before) / 100:+.2f} 元）")
@@ -131,9 +132,10 @@ def prompt_leave(agent, model_mode):
 
 
 def interactive(agent, model_mode):
-    shift_id = agent.peaks[0]["id"]
+    active = agent.active_shift(agent.now())
+    shift_id = active["id"] if active else agent.peaks[-1]["id"]
     while True:
-        print("\n[1] 查看班表  [2] 录入请假  [3] 员工回复  [4] 查看记录  [5] 店长审批  [0] 退出")
+        print("\n[1] 查看班表  [2] 录入请假  [3] 员工回复  [4] 查看记录  [5] 店长审批  [6] 推进时间  [7] 重置案例  [0] 退出")
         try:
             action = input("> ").strip()
             if action == "0":
@@ -143,6 +145,23 @@ def interactive(agent, model_mode):
                 continue
             if action == "2":
                 shift_id = prompt_leave(agent, model_mode) or shift_id
+                continue
+            if action == "6":
+                value = input(f"当前 {agent.now()} · 输入分钟数或日期时间（如 2026-11-28 07:45） > ").strip()
+                update = {"minutes": int(value)} if value.isascii() and value.isdecimal() else {"at": value.replace(" ", "T")}
+                now = GroupChat(agent).advance_clock(update)
+                active = agent.active_shift(now)
+                if active:
+                    shift_id = active["id"]
+                print(f"演示时间 {now} · {window(active) if active else '暂无后续演示班次'}")
+                continue
+            if action == "7":
+                _, generation = agent.clock()
+                if input("当前案例的记录将清空。输入「确认重置」继续 > ").strip() == "确认重置":
+                    GroupChat(agent).reset_case(confirmed=True, generation=generation)
+                    active = agent.active_shift(agent.now())
+                    shift_id = active["id"] if active else agent.peaks[-1]["id"]
+                    print("案例已重置，已恢复初始班表和时间。")
                 continue
             if action not in {"3", "4", "5"}:
                 raise ValueError("请选择菜单中的编号。")

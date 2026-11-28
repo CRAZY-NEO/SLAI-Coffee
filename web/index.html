@@ -15,25 +15,42 @@
         <span class="brand-mark" aria-hidden="true"><span></span></span>
         <div><h1>门店排班</h1><p id="store">SLAI-Coffee</p></div>
       </div>
-      <p class="clock">演示时间 <strong id="reference-date">—</strong></p>
+      <div class="top-controls">
+        <p class="clock">演示时间 <strong id="reference-date">—</strong></p>
+        <div class="top-steps" role="group" aria-label="快速推进时间">
+          <button type="button" class="top-action" data-minutes="1" disabled>+1 分钟</button>
+          <button type="button" class="top-action" data-minutes="5" disabled>+5 分钟</button>
+          <button type="button" class="top-action" data-minutes="15" disabled>+15 分钟</button>
+        </div>
+        <div class="top-actions">
+          <button type="button" class="top-action" id="open-clock" disabled>指定时间</button>
+          <button type="button" class="top-action" id="open-model" disabled>模型设置</button>
+          <button type="button" class="top-action top-reset" id="open-reset" disabled>重置案例</button>
+        </div>
+      </div>
     </div>
   </header>
   <main class="frame layout">
-    <section class="panel chat" aria-labelledby="group-title">
+    <section class="panel chat" aria-labelledby="chat-title">
+      <nav id="channels" class="conversation-nav" aria-label="排班会话">
+        <button type="button" data-channel="group" aria-pressed="true" disabled>门店工作群</button>
+        <button type="button" data-channel="manager" aria-pressed="false" disabled>店长会话<span id="manager-pending" class="channel-status" hidden>待审批</span></button>
+      </nav>
       <div class="panel-head chat-head">
-        <div><h2 id="group-title">门店工作群</h2><p class="sub">请假和调班回复在群内确认</p></div>
-        <label class="speaker" for="speaker">模拟发言身份
+        <div><h2 id="chat-title" class="visually-hidden">门店工作群</h2><p class="sub" id="chat-context">请假、邀约和主动顶班</p></div>
+        <label class="speaker" id="speaker-field" for="speaker">模拟发言身份
           <select id="speaker" disabled></select>
         </label>
+        <p class="speaker" id="manager-speaker" hidden>发言身份 <strong>店长</strong></p>
       </div>
-      <div id="feed" class="feed" role="log" aria-label="群聊消息" tabindex="0">
-        <p class="empty">正在加载群聊…</p>
+      <div id="feed" class="feed" role="log" aria-labelledby="chat-title" tabindex="0">
+        <p class="empty">正在加载会话…</p>
       </div>
       <div class="compose">
         <div id="quick" class="actions" aria-label="快捷回复"></div>
         <form id="composer">
-          <label class="visually-hidden" for="body">群消息</label>
-          <textarea id="body" maxlength="500" rows="2" placeholder="输入群消息，例如：明早来不了" disabled></textarea>
+          <label class="visually-hidden" for="body">会话消息</label>
+          <textarea id="body" maxlength="500" rows="2" placeholder="例如「明早九点到十一点请假」" disabled></textarea>
           <button class="primary" id="send" type="submit" disabled>发送</button>
         </form>
         <p id="notice" role="status" class="notice" hidden></p>
@@ -56,5 +73,55 @@
       <div id="deskbody" class="desk-body"><p class="empty">正在加载班表…</p></div>
     </section>
   </main>
+  <dialog class="settings" id="clock-dialog" aria-labelledby="clock-title">
+    <form class="settings-form" id="clock-form">
+      <div class="settings-head">
+        <div><h2 id="clock-title">推进演示时间</h2><p class="sub" id="clock-current"></p></div>
+        <button type="button" id="close-clock">关闭</button>
+      </div>
+      <div><button type="button" id="clock-before">到开班前 15 分钟</button></div>
+      <label for="clock-at">指定时间（门店本地）
+        <input id="clock-at" type="datetime-local" required>
+      </label>
+      <p class="sub">越过邀约截止时间会自动顺延候补。</p>
+      <p class="settings-feedback error" id="clock-result" role="status" hidden></p>
+      <div class="settings-actions"><button type="submit" class="primary">推进到此时间</button></div>
+    </form>
+  </dialog>
+  <dialog class="settings" id="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-help">
+    <form class="settings-form" id="reset-form">
+      <h2 id="reset-title">重置当前案例？</h2>
+      <p class="sub" id="reset-help">工作群和店长会话、请假、邀约、顶班、审批、变更单及日志都会清空。班表和演示时间将恢复初始值。</p>
+      <p class="settings-feedback error" id="reset-result" role="status" hidden></p>
+      <div class="settings-actions">
+        <button type="button" id="cancel-reset" autofocus>取消</button>
+        <button type="submit" class="danger" id="confirm-reset">清空并重置</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="settings" id="model-dialog" aria-labelledby="model-title" aria-describedby="model-help">
+    <form class="settings-form" id="model-form">
+      <div class="settings-head">
+        <div><h2 id="model-title">模型设置</h2><p class="sub" id="model-current"></p></div>
+        <button type="button" id="close-model">关闭</button>
+      </div>
+      <p class="sub" id="model-help">测试会验证「我明早要请假」这类自然语言消息。启用后，请假文本会发送到所填的服务。</p>
+      <label for="model-endpoint">API 地址
+        <input id="model-endpoint" type="url" required maxlength="1000" placeholder="https://api.openai.com/v1">
+      </label>
+      <label for="model-name">模型名
+        <input id="model-name" type="text" required maxlength="200" autocomplete="off" placeholder="gpt-6-luna">
+      </label>
+      <label for="model-key">API Key（如服务需要）
+        <input id="model-key" type="password" maxlength="2048" autocomplete="new-password">
+      </label>
+      <p class="sub">在这里填写的 API Key 仅保存在当前服务的内存里。</p>
+      <p class="settings-feedback" id="model-result" role="status" hidden></p>
+      <div class="settings-actions">
+        <button type="button" id="model-offline">切回离线</button>
+        <button type="submit" id="model-enable" class="primary">测试并启用</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>
