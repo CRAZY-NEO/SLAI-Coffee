@@ -9,7 +9,8 @@ from workflow import case_window, one
 
 
 def current_case(db, names, window):
-    cases = rows(db, """SELECT * FROM cases WHERE status NOT IN ('已替换','已撤回','时段已过','班次已变化')
+    cases = rows(db, """SELECT * FROM cases WHERE status NOT IN
+                        ('已替换','已撤回','时段已过','班次已变化','已调整请假时段')
                         ORDER BY rowid DESC LIMIT 12""")
     for case in cases:
         if case["employee"] in names or any(

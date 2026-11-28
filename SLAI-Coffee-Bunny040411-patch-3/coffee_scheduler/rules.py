@@ -72,7 +72,8 @@ def evaluate(db, shift, case_id, own_offer=None):
             ).fetchone()
             if not (base_available or extra_available):
                 reasons.append("空闲时段未覆盖待补时段")
-        for s in rows(db, "SELECT DISTINCT status FROM shifts WHERE employee=? AND start<? AND end>?", (eid, end, start)):
+        for s in rows(db, """SELECT DISTINCT status FROM shifts WHERE employee=? AND start<? AND end>?
+                             AND status IN ('在岗','请假')""", (eid, end, start)):
             reasons.append("本人已请假" if s["status"] == "请假" else "已有重叠班次")
         past = db.execute("""SELECT status FROM offers WHERE case_id=? AND employee=?
                              AND status IN ('已拒绝','超时未回复')""", (case_id, eid)).fetchone()

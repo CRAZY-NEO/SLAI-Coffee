@@ -1,7 +1,7 @@
 import json
 import re
 
-from parser import TIME_PURPOSE, VOLUNTEER, WITHDRAW, WITHDRAW_PROMPT, end_time_reply
+from parser import RESTORE_SEGMENT, TIME_PURPOSE, VOLUNTEER, WITHDRAW, WITHDRAW_PROMPT, end_time_reply
 from rules import can_fill_role, evaluate, hours, minutes, money, quote, rule, weekly
 from schedule import coverage, current_window, label, roster
 from store import (
@@ -39,11 +39,12 @@ def binding(db, sender):
                             WHERE c.employee=? AND s.store=? AND c.before_json IS NOT NULL
                               AND c.status!='已恢复原班'
                               AND s.status='请假' AND s.end>?
-                            ORDER BY s.start LIMIT 2""", (sender, STORE, now))
+                            ORDER BY s.start""", (sender, STORE, now))
+    effective_windows = [{key: entry[key] for key in ("id", "start", "end")} for entry in effective]
     active = effective[0] if len(effective) == 1 else None
     active_id = active.pop("id") if active else None
     return dict(shifts=[s["id"] for s in shifts], leaves=[c["id"] for c in leaves], leave_draft=draft,
-                effective_leave=active, effective_case=active_id,
+                effective_leave=active, effective_case=active_id, effective_windows=effective_windows,
                 multiple_effective_leaves=len(effective) > 1,
                 offers=[o["id"] for o in offers], volunteer_cases=volunteer_cases,
                 leave_question=question["body"] if question else None,
@@ -401,20 +402,66 @@ def restore_shift(db, case, shift):
                (start, end, shift["id"]))
 
 
-def restore_leave(db, sender, mid, cid):
+def split_restored_leave(db, case, shift, offer, mid, start, end, cost, policy):
+    version = shift["version"] + 1
+    db.execute("UPDATE shifts SET status='已拆分',version=? WHERE id=?", (version, shift["id"]))
+    db.execute("UPDATE cases SET status='已调整请假时段' WHERE id=?", (case["id"],))
+    db.execute("""UPDATE offers SET status='已取消',reason='原员工已恢复部分原班',closed_at=?
+                  WHERE id=?""", (demo_time(db), offer["id"]))
+    close_volunteers(db, case["id"], reason="待补时段已调整")
+    db.execute("INSERT INTO shifts VALUES(?,?,?,?,?,?,'在岗',?)",
+               (uid(), shift["store"], shift["employee"], shift["role"], start, end, version))
+
+    before = json.loads(case["before_json"])
+    original = json.loads(case["original_json"])
+    original_policy = one(db, "SELECT * FROM rules WHERE version=?", (case["rule"],))
+    remaining = []
+    for left, right in ((shift["start"], start), (end, shift["end"])):
+        if left >= right:
+            continue
+        sid, cid = uid(), uid()
+        db.execute("INSERT INTO shifts VALUES(?,?,?,?,?,?,'请假',?)",
+                   (sid, shift["store"], shift["employee"], shift["role"], left, right, version))
+        baseline = [dict(item, id=sid, start=left, end=right) if item["id"] == shift["id"] else item
+                    for item in before]
+        step_cost = quote(original["before"] + minutes(shift["start"], left), minutes(left, right),
+                          original["rate"], original_policy)
+        db.execute("""INSERT INTO cases(id,shift,employee,role,status,reason,before_json,original_json,rule,
+                                        requested_start,requested_end,shift_version)
+                      VALUES(?,?,?,?,'无需补位',?,?,?,?,?,?,?)""",
+                   (cid, sid, case["employee"], case["role"], case["reason"], dump(baseline), dump(step_cost),
+                    case["rule"], left, right, version))
+        remaining.append(dict(id=cid, start=left, end=right))
+        log(db, cid, mid, "保留剩余请假", dict(previous_case=case["id"], start=left, end=right))
+
+    log(db, case["id"], mid, "恢复部分原班", dict(start=start, end=end, offer=offer["id"],
+                                                cost=cost, rule=policy["version"], remaining=remaining))
+    periods = "、".join(label(slot["start"], slot["end"]) for slot in remaining)
+    say(db, f"@{name(db, case['employee'])} 已恢复 {label(start, end)} 上班。{periods} 仍为请假。")
+    say(db, f"@{name(db, offer['employee'])} {label(shift['start'], shift['end'])} 的原邀约已取消，待补时段已调整。")
+    for slot in remaining:
+        child = one(db, "SELECT * FROM cases WHERE id=?", (slot["id"],))
+        if any(d["role"] == child["role"] and d["filled"] < d["needed"] for d in coverage(db, slot)):
+            invite(db, child, mid)
+    refresh_volunteers(db, mid)
+
+
+def restore_leave(db, sender, mid, cid, segment=None):
     case = one(db, "SELECT * FROM cases WHERE id=? AND employee=? AND status='邀约中'", (cid, sender))
     offer = one(db, "SELECT * FROM offers WHERE case_id=? AND status='待回复'", (cid,))
     if not case or not offer:
         say(db, "这条请假或邀约的状态已变化，请核对班表。")
         return
     shift = shift_of(db, case)
-    start, end = shift["start"], shift["end"]
+    start, end = segment or (shift["start"], shift["end"])
     now = demo_time(db)
     staff = one(db, "SELECT * FROM employees WHERE id=?", (sender,))
     policy = rule(db)
     before = weekly(db, sender, start)
     added = minutes(start, end)
-    if now >= shift_timestamp(start):
+    if not shift["start"] <= start < end <= shift["end"]:
+        reason = "恢复时段须在原请假范围内"
+    elif now >= shift_timestamp(start):
         reason = "请假时段已开始"
     elif not can_fill_role(staff, shift["role"], policy):
         reason = "岗位或资质不符"
@@ -431,17 +478,49 @@ def restore_leave(db, sender, mid, cid):
         log(db, cid, mid, "恢复原班拦截", dict(reason=reason, rule=policy["version"]))
         say(db, f"@{staff['name']} 暂未恢复原班。{reason}。")
         return
-
+    cost = quote(before, added, staff["rate"], policy)
+    if (start, end) != (shift["start"], shift["end"]):
+        split_restored_leave(db, case, shift, offer, mid, start, end, cost, policy)
+        return
     restore_shift(db, case, shift)
     db.execute("UPDATE cases SET status='已恢复原班' WHERE id=?", (cid,))
     db.execute("UPDATE offers SET status='已取消',reason='原员工已恢复原班',closed_at=? WHERE id=?", (now, offer["id"]))
     close_volunteers(db, cid, reason="原员工已恢复原班")
     log(db, cid, mid, "恢复原班", dict(employee=sender, start=start, end=end, offer=offer["id"],
-                                       rule=policy["version"], cost=quote(before, added, staff["rate"], policy)))
+                                       rule=policy["version"], cost=cost))
     period = label(start, end)
     say(db, f"@{staff['name']} 已撤销 {period} 的请假，这段班仍由你上。")
     say(db, f"@{name(db, offer['employee'])} {period} 的补班邀约已取消，原员工已恢复上班。")
     refresh_volunteers(db, mid)
+
+
+def return_for_segment(db, sender, mid, body, sent, bound, live):
+    try:
+        times = range_in(body)
+        days = {day.isoformat() for day in dates_in(body, sent)}
+    except (ValueError, OverflowError):
+        times, days = None, set()
+    matches = []
+    if times and len(days) <= 1:
+        for window in bound:
+            day = window["start"][:10]
+            if days and day not in days:
+                continue
+            start, end = (f"{day}T{clock}" for clock in times)
+            if window["start"] <= start < end <= window["end"]:
+                matches.append((window, (start, end)))
+    if len(matches) != 1:
+        say(db, f"@{name(db, sender)} 请注明日期和起止时间，恢复时段须与本人一条已生效的请假匹配。")
+        return
+    window, segment = matches[0]
+    if window not in live:
+        say(db, f"@{name(db, sender)} 原请假时段已变化，请核对班表后再回复。")
+        return
+    if not one(db, "SELECT id FROM offers WHERE case_id=? AND status='待回复'", (window["id"],)):
+        say(db, f"@{name(db, sender)} {label(window['start'], window['end'])} 的补位已进入下一阶段。"
+                "如需恢复上班，请联系店长协调。")
+        return
+    restore_leave(db, sender, mid, window["id"], segment)
 
 
 def withdraw_leave(db, sender, mid, live):
@@ -600,6 +679,7 @@ def act(db, msg, parsed, target=None):
     same_leave = (bind["shifts"] == live["shifts"] and bind["leaves"] == live["leaves"]
                   and (bound_question, bound_kind) == (live["leave_question"], live["question_kind"]))
     same_withdrawal = same_leave and (bool(live["leaves"]) or bind.get("effective_case") == live["effective_case"])
+    reply_to = target or (bind["offers"][0] if len(bind["offers"]) == 1 else None)
     if intent == "询问班表":
         window = current_window(db)
         if window:
@@ -607,6 +687,8 @@ def act(db, msg, parsed, target=None):
             say(db, f"{label(window['start'], window['end'])} 在岗安排：{people or '暂无人员'}。", chat=msg["chat"])
         else:
             say(db, "当前时钟之后暂无演示班次。", chat=msg["chat"])
+    elif intent == RESTORE_SEGMENT and sender != "manager":
+        return_for_segment(db, sender, mid, body, sent, bind.get("effective_windows", []), live["effective_windows"])
     elif intent in (VOLUNTEER, "主动顶班") and sender != "manager":
         candidates = [window for window in bind.get("volunteer_cases", [])
                       if (target is None or target == window["id"]) and accepts_window(window, body, sent)]
@@ -642,20 +724,26 @@ def act(db, msg, parsed, target=None):
             say(db, f"@{name(db, sender)} 新的请假时段还缺结束时间，请补充后再确认。")
         else:
             confirm_leave(db, one(db, "SELECT * FROM cases WHERE id=?", (live["leaves"][0],)), mid)
-    elif intent in ("接受邀约", "拒绝邀约") and len(bind["offers"]) == 1 and bind["offers"] == live["offers"] and target in (None, live["offers"][0]):
-        offer_id = live["offers"][0]
+    elif intent in ("接受邀约", "拒绝邀约") and reply_to in bind["offers"] and reply_to in live["offers"]:
         window = one(db, """SELECT s.start,s.end FROM offers o JOIN cases c ON c.id=o.case_id
-                            JOIN shifts s ON s.id=c.shift WHERE o.id=?""", (offer_id,))
+                            JOIN shifts s ON s.id=c.shift WHERE o.id=?""", (reply_to,))
         if intent == "接受邀约" and not accepts_window(window, body, sent):
-            say(db, "请核对邀约时段。需要能覆盖该待补时段，才能确认接班。")
+            say(db, f"@{name(db, sender)} 请核对邀约时段。当前邀约为 {label(**window)}。"
+                    "你回复的时段与邀约不完全一致，请确认能否接完整时段。")
         else:
             db.execute("DELETE FROM leave_questions WHERE employee=? AND kind='purpose'", (sender,))
-            reply(db, offer_id, sender, mid, sent, intent == "接受邀约", reason)
-    elif intent in ("接受邀约", "拒绝邀约") and one(
-        db, """SELECT id FROM offers WHERE id=? AND employee=? AND status='已取消' AND reason='原员工已恢复原班'""",
-        (target or (bind["offers"][0] if len(bind["offers"]) == 1 else None), sender)
-    ):
-        say(db, "这条补班邀约已取消，原员工已恢复上班。")
+            reply(db, reply_to, sender, mid, sent, intent == "接受邀约", reason)
+    elif intent in ("接受邀约", "拒绝邀约") and (closed := one(
+        db, """SELECT reason FROM offers WHERE id=? AND employee=? AND status='已取消'
+               AND reason IN ('原员工已恢复原班','原员工已恢复部分原班')""",
+        (reply_to, sender)
+    )):
+        if closed["reason"] == "原员工已恢复原班":
+            say(db, "这条补班邀约已取消，原员工已恢复上班。")
+        else:
+            say(db, "这条补班邀约已取消，待补时段已调整。请核对群里的最新邀约。")
+    elif intent in ("接受邀约", "拒绝邀约") and not target and len(live["offers"]) > 1:
+        say(db, "你有多条待回复邀约，请使用对应时段的快捷按钮。")
     elif intent == "待澄清":
         say(db, "这条消息还未登记。请说明日期与起止时间，或核对你要确认的请假及邀约时段。")
     else:

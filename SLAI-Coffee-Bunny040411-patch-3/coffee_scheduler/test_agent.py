@@ -701,6 +701,57 @@ class Scheduling(unittest.TestCase):
         self.msg("E01", "我不用请假了可以上班")
         self.assertEqual([c["status"] for c in self.app.state()["cases"]], ["已恢复原班", "已恢复原班"])
 
+    def test_timed_return_shrinks_own_vacancy_and_checks_the_invitees_reply(self):
+        self.msg("E01", "7-9点请假")
+        self.msg("E01", "明天")
+        self.msg("E01", "确认")
+        original = self.app.state()
+        old_offer, = original["offers"]
+        self.online()
+        with patch.object(language, "model_call", return_value=language.result(language.VOLUNTEER)) as model:
+            self.msg("E01", "我7-8点可以补班")
+            revised = self.app.state()
+            new_case, old_case = revised["cases"]
+            new_offer, cancelled_offer = revised["offers"]
+            self.assertEqual(old_case["status"], "已调整请假时段")
+            self.assertEqual((cancelled_offer["id"], cancelled_offer["status"]), (old_offer["id"], "已取消"))
+            self.assertEqual((new_case["requested_start"], new_case["requested_end"]),
+                             ("2026-11-28T08:00", "2026-11-28T09:00"))
+            self.assertEqual((new_offer["employee"], new_offer["status"], new_offer["expires_at"]),
+                             ("E02", "待回复", "2026-11-28T00:00:00+08:00"))
+            self.assertEqual(new_case["original"]["pay"], 3600)
+            self.assertEqual([(s["start"][11:], s["end"][11:]) for s in revised["roster"] if s["employee"] == "E01"],
+                             [("07:00", "08:00"), ("09:00", "11:00")])
+            self.assertEqual(revised["volunteers"], [])
+
+            self.msg("E02", "我7-8点可以补班")
+            unchanged = self.app.state()
+            self.assertIn("当前邀约为", unchanged["messages"][-1]["text"])
+            self.assertIn("08:00–09:00", unchanged["messages"][-1]["text"])
+            self.assertEqual(unchanged["offers"], revised["offers"])
+            self.msg("E02", "接受该时段邀约", action="接受邀约", target=old_offer["id"])
+            self.assertEqual(cancelled_offer["reason"], "原员工已恢复部分原班")
+            self.assertIn("待补时段已调整", self.app.state()["messages"][-1]["text"])
+            self.msg("E02", "我8-9点可以补班")
+        model.assert_not_called()
+        after = self.app.state("current")
+        order = after["cases"][0]["order"]
+        self.assertEqual((order["new_name"], order["original"]["pay"], order["delta"]), ("许宁", 3600, -400))
+        self.assertEqual((after["week"]["totals"]["E01"], after["week"]["totals"]["E02"]), (31 * 60, 29 * 60))
+
+    def test_return_in_middle_preserves_both_remaining_vacancies(self):
+        self.msg("E01", "明天七点到十点请假")
+        self.msg("E01", "确认")
+        self.msg("E01", "我八点到九点可以上班")
+        state = self.app.state()
+        windows = [(c["requested_start"][11:], c["requested_end"][11:])
+                   for c in state["cases"] if c["status"] == "邀约中"]
+        self.assertCountEqual(windows, [("07:00", "08:00"), ("09:00", "10:00")])
+        offers = [offer for offer in state["offers"] if offer["status"] == "待回复"]
+        for offer in offers:
+            self.msg(offer["employee"], "接受该时段邀约", action="接受邀约", target=offer["id"])
+        self.assertEqual(sum(c["status"] == "已补位" for c in self.app.state()["cases"]), 2)
+
     def test_employee_return_preserves_accepted_handoff(self):
         self.start()
         self.msg("E02", "同意")

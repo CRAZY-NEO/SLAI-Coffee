@@ -17,6 +17,7 @@ EXPLAIN = "询问排班原因"
 TIME_PURPOSE = "澄清时段用途"
 WITHDRAW = "撤回请假草稿"
 WITHDRAW_PROMPT = "确认是否撤回请假"
+RESTORE_SEGMENT = "恢复部分原班"
 VOLUNTEER = "自愿补班"
 INTENTS = {"申请请假", "确认请假", "接受邀约", "拒绝邀约", "询问班表", EXPLAIN, WITHDRAW, VOLUNTEER, "待澄清", "其他"}
 SAMPLE = "我发烧了，想请假明天早班。"
@@ -28,6 +29,7 @@ intent 限定为申请请假、确认请假、撤回请假草稿、接受邀约�
 leave_followup 表示正在补充请假信息，单独回答日期或时间时应结合该待办理解。effective_leave 表示已生效的请假；员工要恢复上班时仍可标为撤回请假草稿，由程序判断能否恢复原班。
 员工想请假但没给日期时仍标为申请请假，程序会追问。条件性同意应待澄清，只有接受整个待补时段才算接受。
 volunteer_windows 列出发言人可报名的待补时段。员工明确表示愿意替该缺口顶班，可以标为自愿补班。报名是本人对该缺岗时段的承诺，不能将询问、转述或不确定的表达标为自愿补班。员工正在回复本人收到的邀约时按接受或拒绝处理。
+发言人有已生效请假时，说自己能回来上其中一段是恢复本人原班，可标为撤回请假草稿。
 询问为什么选某人、候补如何排序、工时/加班如何算或邀约为何关闭，都属于询问排班原因，只读。
 闲聊、问候、致谢和与排班无关的提问一律标为其他。即使发言人有待办，也不要将闲聊当成回复或时段澄清。
 待澄清仅用于已经明确涉及请假、排班或补位但还缺少关键信息的消息。
@@ -126,6 +128,35 @@ UNCERTAIN_VOLUNTEER = re.compile(
     r"[?？]|[吗么呢吧][。！!\s]*$|想问|能不能|能否|要不要|不(?:想|会|愿意|能|可以|自愿|主动|要|用)|没(?:法|有)|"
     r"无法|来不了|听说|转述|他说|她说|问我|告诉我|希望我|让我|我的|我们|「|『|[“”]"
 )
+TIMED_AVAILABILITY = re.compile(
+    r"(?:可以|能|愿意)(?:再|正常)?(?:来|回来|回去)?(?:上班|补班|顶班|接班|到岗)"
+    r"|(?:恢复|照常)上班"
+)
+
+
+def timed_availability_intent(body, bind):
+    if (not (bind.get("effective_windows") or bind["offers"])
+            or not re.search(r"我|本人", body)
+            or not TIMED_AVAILABILITY.search(body)
+            or UNCERTAIN_VOLUNTEER.search(body)
+            or re.search(r"如果|要是|除非|但|不过|可能|也许|尽量|看情况|不确定|前提|之前|以后|晚到|早退|暂不|没空|不行|拒绝", body)):
+        return None
+    try:
+        times = range_in(body)
+        days = {day.isoformat() for day in dates_in(body, bind["clock"])}
+    except (ValueError, OverflowError):
+        return None
+    if not times:
+        return None
+    windows = bind.get("effective_windows", [])
+    if windows and (not bind["offers"] or any(
+        (not days or w["start"][:10] in days) and w["start"][11:16] < times[1] and times[0] < w["end"][11:16]
+        for w in windows
+    )):
+        return RESTORE_SEGMENT
+    if bind["offers"]:
+        return "接受邀约"
+    return None
 
 
 def volunteer_intent(body, bind):

@@ -146,7 +146,9 @@ class Agent:
                         "驳回借调": "驳回借调", "驳回": "驳回借调",
                     }.get(body.rstrip("。！!"))
                 else:
-                    context_intent = language.withdrawal_intent(body, bind) or language.volunteer_intent(body, bind)
+                    context_intent = (language.timed_availability_intent(body, bind)
+                                      or language.withdrawal_intent(body, bind)
+                                      or language.volunteer_intent(body, bind))
                 if not context_intent and language.is_date_reply(body, bind):
                     context_intent = "申请请假"
                 elif not context_intent and bind.get("question_kind") == "end" and language.end_time_reply(body):
