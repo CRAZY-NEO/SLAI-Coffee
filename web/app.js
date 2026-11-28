@@ -1,187 +1,170 @@
 "use strict";
 
 const byId = (id) => document.getElementById(id);
-const hours = (minutes) => Number((minutes / 60).toFixed(2)) + " 小时";
 const money = (cents) => "¥" + (cents / 100).toFixed(2);
-const windowOf = ({ start, end }) => start.slice(0, 10) + " · " + start.slice(11) + "–" + end.slice(11);
-const localTime = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Singapore", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+const hours = (minutes) => Number((minutes / 60).toFixed(2)) + " 小时";
+const nameOf = (id) => id === "agent" ? "排班助手" : state.people[id];
+const period = ({ start, end }) => start.slice(0, 10) + " · " + start.slice(11) + "–" + end.slice(11);
+const clock = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Singapore", hour: "2-digit", minute: "2-digit", hour12: false,
 });
 let state;
-let activeCaseId;
-let previewRevision = 0;
-let writePending = false;
+let tab = "shift";
+let busy = false;
+let refreshSeq = 0;
+let visibleMessages = "";
+let retry = null;
 
-function node(tag, text = "", className = "") {
-  const element = document.createElement(tag);
-  element.textContent = text;
-  element.className = className;
-  return element;
+function element(tag, text = "", className = "") {
+  const item = document.createElement(tag);
+  item.textContent = text;
+  item.className = className;
+  return item;
 }
 
-function button(label, className, handler) {
-  const element = node("button", label, className);
-  element.type = "button";
-  element.addEventListener("click", () => handler(element));
-  return element;
+function button(label, className, run) {
+  const item = element("button", label, className);
+  item.type = "button";
+  item.addEventListener("click", run);
+  return item;
 }
 
-function notice(text, error = false) {
+function notice(text) {
   const area = byId("notice");
-  area.textContent = text;
   area.hidden = !text;
-  area.classList.toggle("error", error);
+  area.textContent = text;
 }
 
-async function request(path, data) {
-  const response = await fetch(path, data ? {
+async function request(path, payload) {
+  const response = await fetch(path, payload ? {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
+    body: JSON.stringify(payload),
   } : {});
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "请求未完成。");
-  return result;
+  if (response.headers.get("Content-Type")?.includes("application/json")) {
+    const value = await response.json();
+    if (response.ok) return value;
+    throw new Error(value.error || "请求未完成，请稍后重试。");
+  }
+  throw new Error("本地服务未响应，请刷新后重试。");
 }
 
-function clearPreview() {
-  previewRevision++;
-  const area = byId("preview");
-  area.replaceChildren();
-  area.hidden = true;
+function messageNode(message) {
+  const bot = message.sender_id === "agent";
+  const name = nameOf(message.sender_id);
+  const item = element("article", "", bot ? "msg agent" : "msg");
+  item.dataset.sender = message.sender_id;
+  const avatar = element("span", bot ? "助" : name.slice(0, 1), "avatar");
+  avatar.setAttribute("aria-hidden", "true");
+  const content = element("div", "", "message-content");
+  const sent = message.time ? " · " + clock.format(new Date(message.time.replace(" ", "T") + "Z")) : "";
+  content.append(element("p", name + sent, "message-meta"), element("p", message.text, "bubble"));
+  item.append(avatar, content);
+  return item;
 }
 
-async function update(trigger, path, data) {
-  if (writePending) return;
-  writePending = trigger.disabled = byId("shift").disabled = true;
-  notice("");
-  try {
-    const result = await request(path, data);
-    state = result.state;
-    if (path === "/api/leave") {
-      activeCaseId = null;
-      clearPreview();
-      byId("message").value = "";
+function renderFeed(follow = false) {
+  const feed = byId("feed");
+  const messages = state.chat.messages;
+  const key = messages.map((item) => item.id).join(",");
+  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 70;
+  if (key !== visibleMessages || !feed.querySelector(".msg")) {
+    const welcome = {
+      sender_id: "agent",
+      text: "排班工作群已开启。请在群里说明请假日期和时段，或以受邀人身份回复整班邀约。",
+    };
+    feed.replaceChildren(messageNode(welcome), ...messages.map(messageNode));
+    visibleMessages = key;
+  }
+  for (const item of feed.children) item.classList.toggle("mine", item.dataset.sender === byId("speaker").value);
+  if (nearBottom || follow) feed.scrollTop = feed.scrollHeight;
+}
+
+function changeSpeaker(sender) {
+  byId("speaker").value = sender;
+  sessionStorage.setItem("slai-speaker", sender);
+  renderFeed();
+  renderQuick();
+}
+
+function renderQuick() {
+  const sender = byId("speaker").value;
+  const quick = byId("quick");
+  const actions = state.chat.actions[sender] || [];
+  const controls = actions.map(({ action, label, target, detail }) => {
+    const control = button(label, "action-button", () => send({ action, target }));
+    if (detail) control.append(element("small", detail));
+    return control;
+  });
+  if (!state.chat.waiting_members.includes(sender) && state.chat.waiting_members.length) {
+    const next = state.chat.waiting_members[0];
+    controls.push(button("切换为" + nameOf(next), "action-button switch-button", () => changeSpeaker(next)));
+  }
+  if (sender !== "manager" && state.chat.manager_waiting) {
+    controls.push(button("切换为店长", "action-button switch-button", () => changeSpeaker("manager")));
+  }
+  for (const control of controls) control.disabled = busy;
+  quick.replaceChildren(...controls);
+}
+
+function table(columns, rows) {
+  const wrapper = element("div", "", "table-scroll");
+  const grid = element("table");
+  const head = grid.createTHead().insertRow();
+  for (const column of columns) {
+    const cell = element("th", column);
+    cell.scope = "col";
+    head.append(cell);
+  }
+  const body = grid.createTBody();
+  for (const row of rows) {
+    const line = body.insertRow();
+    for (const item of row) line.append(element("td", item));
+  }
+  wrapper.append(grid);
+  return wrapper;
+}
+
+function badge(label, warning) {
+  return element("span", label, warning ? "badge warn" : "badge");
+}
+
+function roster(shift) {
+  return shift.team.map((row) => [state.roles[row.role], row.name || "待补", money(row.cost_cents)]);
+}
+
+function scheduleView(desk, board) {
+  desk.append(table(["岗位", "当前在岗", "本周已排", "班段成本"], board.current.team.map((row) =>
+    [state.roles[row.role], row.name || "待补", row.employee_id ? hours(board.weekly[row.employee_id]) : "—", money(row.cost_cents)])));
+}
+
+function caseView(desk, cases) {
+  if (!cases.length) desk.append(element("p", "目前没有补位记录。请在群内处理请假或查询班表。", "empty"));
+  for (const item of cases) {
+    const section = element("section", "", "case");
+    const header = element("div", "", "case-head");
+    header.append(element("h3", "#" + item.id + " · " + nameOf(item.departed) + " · " + state.roles[item.role]),
+      badge(state.statuses[item.status], item.status !== "filled"));
+    section.append(header);
+    const invite = item.invitations.find((row) => row.status === "pending");
+    if (invite) section.append(element("p", "正在等待" + nameOf(invite.employee_id) + "在群内回复。"));
+    if (item.approved_plan) section.append(element("p", "店长已批准「" + state.plans[item.approved_plan].title + "」。"));
+    if (item.status === "manager") section.append(element("p", "店长可在群内批准借调、暂停复杂饮品或驳回预案。"));
+    if (item.ranking.length) {
+      const detail = element("details");
+      detail.append(element("summary", "查看候补顺位与排除依据"));
+      let place = 0;
+      detail.append(table(["员工", "预计工时", "替补成本", "顺位与依据"], item.ranking.map((row) =>
+        [row.name, hours(row.projected_minutes), money(row.cost_cents),
+          row.reasons.join("；") || "第 " + ++place + " 顺位"])));
+      section.append(detail);
     }
-    render();
-    notice(result.message);
-  } catch (error) {
-    notice(error.message, true);
-  } finally {
-    writePending = trigger.disabled = byId("shift").disabled = false;
+    desk.append(section);
   }
-}
-
-function showPreview(preview) {
-  const area = byId("preview");
-  const confirm = button("确认登记", "primary", (control) =>
-    update(control, "/api/leave", { token: preview.token }));
-  const actions = node("div", "", "actions");
-  actions.append(confirm, button("取消", "quiet", () => {
-    clearPreview();
-    byId("message").focus();
-  }));
-  area.replaceChildren(
-    node("h3", preview.name + " · " + windowOf(preview)),
-    node("p", preview.roles.join("、") || "登记该班段不可接班"),
-    node("p", preview.summary, "caption"),
-    actions,
-  );
-  area.hidden = false;
-  confirm.focus();
-}
-
-async function preview(trigger, manual = false) {
-  clearPreview();
-  const revision = previewRevision;
-  const data = { employee_id: byId("employee").value, message: byId("message").value };
-  if (manual) data.shift_id = state.shift_id;
-  trigger.disabled = true;
-  notice("");
-  try {
-    const draft = await request("/api/preview", data);
-    if (revision === previewRevision) showPreview(draft);
-  } catch (error) {
-    if (revision === previewRevision) notice(error.message, true);
-  } finally {
-    trigger.disabled = false;
-  }
-}
-
-function tableRow(cells) {
-  const row = node("tr");
-  for (const cell of cells) row.append(node("td", cell));
-  return row;
-}
-
-function renderSchedule() {
-  const { current, weekly } = state.board;
-  byId("shift").value = state.shift_id;
-  byId("roster").replaceChildren(...current.team.map((person) => tableRow([
-    state.roles[person.role], person.name || "缺岗",
-    person.employee_id ? hours(weekly[person.employee_id]) : "—", money(person.cost_cents),
-  ])));
-  const open = current.team.filter((person) => !person.employee_id).length;
-  const coverage = byId("coverage");
-  coverage.textContent = open ? "缺岗 " + open + " 人" : "高峰配置达标";
-  coverage.classList.toggle("warn", open > 0);
-  byId("coverage-cost").textContent = "班段人工成本 " + money(current.cost_cents) + " · " +
-    Number((current.staff_minutes / 60).toFixed(2)) + " 人时";
-}
-
-function renderInvitation(invite) {
-  const box = node("div", "", "invitation");
-  const actions = node("div", "", "actions");
-  const reason = node("input");
-  reason.setAttribute("aria-label", "拒绝原因");
-  reason.placeholder = "拒绝原因（选填）";
-  reason.maxLength = 500;
-  function reply(control, accepted) {
-    update(control, "/api/reply", {
-      shift_id: state.shift_id, invitation_id: invite.id, accepted, reason: reason.value,
-    });
-  }
-  actions.append(
-    button("同意顶班", "primary", (control) => reply(control, true)),
-    button("拒绝顶班", "quiet", (control) => reply(control, false)),
-    reason,
-  );
-  box.append(node("strong", "当前邀请 · " + state.employees[invite.employee_id]), actions);
-  return box;
-}
-
-function renderRanking(entry) {
-  const box = node("div", "", "detail");
-  const scroll = node("div", "", "table-scroll");
-  const table = node("table", "", "rank-table");
-  const head = table.createTHead().insertRow();
-  for (const label of ["候补", "替补成本", "预计周工时", "顺位与依据"]) {
-    const column = node("th", label);
-    column.scope = "col";
-    head.append(column);
-  }
-  const body = table.createTBody();
-  let rank = 0;
-  for (const row of entry.ranking) {
-    const eligible = row.reasons.length === 0;
-    const result = eligible ? "第 " + ++rank + " 顺位" : row.reasons.join("；");
-    const line = tableRow([row.name, money(row.cost_cents), hours(row.projected_minutes), result]);
-    if (eligible) line.lastElementChild.classList.add("eligible");
-    body.append(line);
-  }
-  scroll.append(table);
-  box.append(node("h3", "候补排序"), scroll);
-  return box;
-}
-
-function appendChange(list, label, value) {
-  const item = node("div");
-  item.append(node("dt", label), node("dd", value));
-  list.append(item);
 }
 
 function downloadOrder(order) {
-  const link = node("a");
+  const link = element("a");
   const url = URL.createObjectURL(new Blob([JSON.stringify(order, null, 2)], { type: "application/json" }));
   link.href = url;
   link.download = "schedule-change-" + order.vacancy_id + ".json";
@@ -189,146 +172,137 @@ function downloadOrder(order) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function renderActivity(entry) {
-  const box = node("div", "", "detail");
-  const order = entry.change_order;
-  if (order) {
-    const list = node("dl", "", "changes");
-    const before = order.before.team.find((item) => item.slot_id === entry.slot_id);
-    const after = order.after.team.find((item) => item.slot_id === entry.slot_id);
-    if (before && after) {
-      appendChange(list, "岗位交接", before.name + " → " + after.name);
-      appendChange(list, "该岗位成本", money(before.cost_cents) + " → " + money(after.cost_cents));
-    }
-    appendChange(list, "班段人工成本", money(order.before.cost_cents) + " → " + money(order.after.cost_cents));
-    for (const person of order.weekly) {
-      appendChange(list, person.name + "周工时", hours(person.before) + " → " + hours(person.after));
-    }
-    box.append(node("h3", "排班变更单"), list,
-      button("下载变更单", "quiet actions", () => downloadOrder(order)));
+function orderView(desk, cases) {
+  const orders = cases.map((item) => item.change_order).filter(Boolean);
+  if (!orders.length) desk.append(element("p", "候补在群内接受并通过复核后，将生成变更单。", "empty"));
+  for (const order of orders) {
+    const section = element("section", "", "case");
+    section.append(element("h3", "变更单 #" + order.vacancy_id + " · " + state.roles[order.role]),
+      element("p", "班段人工成本 " + money(order.before.cost_cents) + " → " + money(order.after.cost_cents), "num"),
+      table(["员工", "调整前周工时", "调整后周工时"], order.weekly.map((row) =>
+        [row.name, hours(row.before), hours(row.after)])));
+    const detail = element("details");
+    detail.append(element("summary", "查看变更前后班表"), element("p", "请假前"),
+      table(["岗位", "员工", "成本"], roster(order.before)), element("p", "接班后"),
+      table(["岗位", "员工", "成本"], roster(order.after)));
+    section.append(detail, button("下载变更单", "action-button", () => downloadOrder(order)));
+    desk.append(section);
   }
-  box.append(node("h3", "调整日志", "actions"));
-  const log = node("ol", "", "log");
-  const events = state.board.audit.filter((event) => event.vacancy_id === entry.id && event.kind !== "ranking");
-  for (const event of events.reverse()) {
-    const item = node("li");
+}
+
+function logView(desk, audit) {
+  const list = element("ol", "", "log");
+  for (const event of audit) {
+    const row = element("li");
     const stamp = event.time.replace(" ", "T") + "Z";
-    const time = node("time", localTime.format(new Date(stamp)));
+    const time = element("time", clock.format(new Date(stamp)));
     time.dateTime = stamp;
     const detail = event.kind === "declined" && event.detail ? JSON.parse(event.detail).reason : "";
-    item.append(time, document.createTextNode(event.message + (detail ? "（" + detail + "）" : "")));
-    log.append(item);
+    row.append(time, document.createTextNode(event.message + (detail ? "（" + detail + "）" : "")));
+    list.append(row);
   }
-  box.append(log);
-  return box;
+  if (audit.length) desk.append(list);
+  else desk.append(element("p", "暂无排班操作记录。", "empty"));
 }
 
-function renderEmergency(entry) {
-  const box = node("div", "", "review");
-  if (entry.approved_plan) {
-    const plan = state.plans[entry.approved_plan];
-    box.append(node("h3", "已审批 · " + plan.title), node("p", plan.action));
-  } else if (entry.status === "denied") {
-    box.append(node("h3", "预案已驳回"), node("p", "岗位仍缺人，等待店长处理。"));
-  } else {
-    box.append(node("h3", "待审批预案"));
-    function decide(control, approved, plan) {
-      return update(control, "/api/approve", { shift_id: state.shift_id, vacancy_id: entry.id, approved, plan });
-    }
-    for (const [key, plan] of Object.entries(state.plans)) {
-      const actions = node("div", "", "actions");
-      actions.append(button("批准" + plan.title, "quiet", (control) => decide(control, true, key)),
-        node("p", plan.action, "muted"));
-      box.append(actions);
-    }
-    box.append(button("驳回预案", "quiet actions", (control) => decide(control, false, "borrow")));
+function renderDesk() {
+  const { board } = state;
+  byId("shift").value = state.shift_id;
+  const desk = byId("deskbody");
+  byId("coverage-cost").textContent = "班段人工成本 " + money(board.current.cost_cents) +
+    " · " + Number((board.current.staff_minutes / 60).toFixed(2)) + " 人时";
+  byId("coverage").replaceChildren(...Object.entries(state.staffing).map(([role, needed]) => {
+    const filled = board.current.team.filter((item) => item.role === role && item.employee_id).length;
+    return badge(state.roles[role] + " " + filled + " / " + needed + (filled < needed ? " · 缺岗" : ""), filled < needed);
+  }));
+  for (const control of byId("tabs").querySelectorAll("button")) {
+    control.setAttribute("aria-pressed", String(control.dataset.tab === tab));
   }
-  if (entry.contingency?.fallback) box.append(node("p", entry.contingency.fallback, "caption"));
-  return box;
+  desk.replaceChildren();
+  if (tab === "shift") scheduleView(desk, board);
+  if (tab === "cases") caseView(desk, board.cases);
+  if (tab === "orders") orderView(desk, board.cases);
+  if (tab === "log") logView(desk, board.audit);
 }
 
-function renderEvents() {
-  const select = byId("event-select");
-  const content = byId("event-content");
-  const cases = state.board.cases;
-  select.hidden = cases.length === 0;
-  select.replaceChildren(...cases.map((item) => new Option(
-    "#" + item.id + " · " + state.employees[item.departed] + " · " + state.statuses[item.status], item.id)));
-  if (cases.length === 0) {
-    content.replaceChildren(node("p", "登记请假后，这里会显示候补和审批进度。", "empty"));
-    return;
-  }
-
-  const entry = cases.find((item) => item.id === activeCaseId) ?? cases[0];
-  activeCaseId = entry.id;
-  select.value = entry.id;
-  const summary = node("div", "", "summary");
-  summary.append(node("h3", state.employees[entry.departed] + "请假 · " + state.roles[entry.role]),
-    node("span", state.statuses[entry.status], entry.status === "filled" ? "badge" : "badge warn"));
-  content.replaceChildren(summary);
-  if (entry.note) content.append(node("p", entry.note, "message"));
-  const pending = entry.invitations.find((invite) => invite.status === "pending");
-  if (pending) content.append(renderInvitation(pending));
-  if (["manager", "approved", "denied"].includes(entry.status)) content.append(renderEmergency(entry));
-  const details = node("div", "", "detail-grid");
-  details.append(renderRanking(entry), renderActivity(entry));
-  content.append(details);
-}
-
-function render() {
-  renderSchedule();
-  renderEvents();
-}
-
-byId("leave-form").addEventListener("input", clearPreview);
-byId("event-select").addEventListener("change", (event) => {
-  activeCaseId = Number(event.target.value);
-  renderEvents();
-});
-byId("shift").addEventListener("change", async (event) => {
-  clearPreview();
-  const control = event.target;
-  control.disabled = true;
-  try {
-    state = await request("/api/state?shift=" + encodeURIComponent(control.value));
-    activeCaseId = null;
-    render();
-    notice("");
-  } catch (error) {
-    control.value = state.shift_id;
-    notice(error.message, true);
-  } finally {
-    control.disabled = false;
-  }
-});
-byId("example-button").addEventListener("click", () => {
-  byId("employee").value = "E01";
-  byId("message").value = "发烧了，明早来不了";
-  clearPreview();
-  byId("message").focus();
-});
-byId("leave-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  preview(byId("preview-button"));
-});
-byId("manual-button").addEventListener("click", (event) => preview(event.currentTarget, true));
-
-async function start() {
-  try {
-    state = await request("/api/state");
+function showState(next, follow = false) {
+  state = next;
+  const speaker = byId("speaker");
+  if (!speaker.options.length) {
+    speaker.replaceChildren(...Object.entries(state.people).map(([id, name]) => new Option(name, id)));
+    const chosen = sessionStorage.getItem("slai-speaker");
+    if (state.people[chosen]) speaker.value = chosen;
+    byId("shift").replaceChildren(...state.shifts.map((shift) => new Option(period(shift), shift.id)));
     byId("store").textContent = state.store;
     byId("reference-date").textContent = state.demo_now.replace("T", " ");
-    byId("employee").replaceChildren(...Object.entries(state.employees).map(
-      ([id, name]) => new Option(name, id),
-    ));
-    byId("shift").replaceChildren(...state.shifts.map((shift) => new Option(windowOf(shift), shift.id)));
-    for (const key of ["employee", "shift", "preview-button", "manual-button", "example-button"]) {
-      byId(key).disabled = false;
-    }
-    render();
+  }
+  renderFeed(follow);
+  renderQuick();
+  renderDesk();
+}
+
+function setBusy(value) {
+  busy = value;
+  for (const id of ["speaker", "shift", "body", "send"]) byId(id).disabled = value || !state;
+  for (const item of byId("quick").querySelectorAll("button")) item.disabled = value;
+}
+
+async function send(fields) {
+  if (busy || !state || (fields.text !== undefined && !fields.text)) return;
+  const data = { sender_id: byId("speaker").value, shift_id: state.shift_id, ...fields };
+  const key = JSON.stringify(data);
+  if (retry?.key !== key) retry = { key, id: crypto.randomUUID() };
+  setBusy(true);
+  refreshSeq++;
+  notice("");
+  try {
+    const next = await request("/api/message", { ...data, request_id: retry.id });
+    retry = null;
+    if (fields.text !== undefined) byId("body").value = "";
+    showState(next, true);
   } catch (error) {
-    notice("无法加载班表。请确认本地服务已启动，再刷新页面。", true);
+    notice(error.message);
+  } finally {
+    setBusy(false);
+    byId("body").focus();
   }
 }
 
-start();
+async function refresh(shift = state?.shift_id, manual = false) {
+  if (busy && !manual) return;
+  if (manual) setBusy(true);
+  const seq = ++refreshSeq;
+  const path = "/api/state" + (shift ? "?shift=" + encodeURIComponent(shift) : "");
+  try {
+    const next = await request(path);
+    if (seq === refreshSeq && (manual || !busy) && JSON.stringify(next) !== JSON.stringify(state)) showState(next);
+  } catch (error) {
+    if (manual || !state) {
+      notice(error.message);
+      if (state) byId("shift").value = state.shift_id;
+    }
+  } finally {
+    if (manual || !busy) setBusy(false);
+  }
+}
+
+byId("speaker").addEventListener("change", (event) => changeSpeaker(event.target.value));
+byId("shift").addEventListener("change", (event) => refresh(event.target.value, true));
+byId("tabs").addEventListener("click", (event) => {
+  const control = event.target.closest("[data-tab]");
+  if (!control || !state) return;
+  tab = control.dataset.tab;
+  renderDesk();
+});
+byId("composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  send({ text: byId("body").value.trim() });
+});
+byId("body").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    byId("composer").requestSubmit();
+  }
+});
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 4000);

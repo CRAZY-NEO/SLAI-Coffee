@@ -189,11 +189,13 @@ class Scheduler:
             self._log(conn, "invalid", f"{self.employees[pending['employee_id']]['name']}的邀请已失效", vacancy_id)
         if passed:
             candidate = next(iter(passed.values()))
-            conn.execute(
+            invitation = conn.execute(
                 "INSERT INTO invitation(vacancy_id, employee_id) VALUES (?, ?)", (vacancy_id, candidate["id"])
             )
             conn.execute("UPDATE vacancy SET status = 'waiting' WHERE id = ?", (vacancy_id,))
-            self._log(conn, "invite", f"模拟邀请 {candidate['name']} 接班", vacancy_id)
+            self._log(conn, "invite", f"模拟邀请 {candidate['name']} 接班", vacancy_id, {
+                "invitation_id": invitation.lastrowid, "employee_id": candidate["id"],
+            })
         else:
             conn.execute("UPDATE vacancy SET status = 'manager' WHERE id = ?", (vacancy_id,))
             plan = {
@@ -227,9 +229,12 @@ class Scheduler:
 
     def preview_leave(self, shift_id, employee_id):
         """Capture the affected slots without changing the roster."""
-        shift = self._leave_target(shift_id, employee_id)
         with self._connect() as conn:
-            assigned = self._assigned_roles(conn, shift_id, employee_id)
+            return self._preview_leave(conn, shift_id, employee_id)
+
+    def _preview_leave(self, conn, shift_id, employee_id):
+        shift = self._leave_target(shift_id, employee_id)
+        assigned = self._assigned_roles(conn, shift_id, employee_id)
         return {
             "shift_id": shift_id, "employee_id": employee_id, "name": self.employees[employee_id]["name"],
             "start": shift["start"], "end": shift["end"],
@@ -238,146 +243,158 @@ class Scheduler:
         }
 
     def record_leave(self, shift_id, employee_id, note="", *, expected_slots=None):
+        with self._connect("BEGIN IMMEDIATE") as conn:
+            return self._record_leave(conn, shift_id, employee_id, note, expected_slots)
+
+    def _record_leave(self, conn, shift_id, employee_id, note, expected_slots):
         shift = self._leave_target(shift_id, employee_id)
         name = self.employees[employee_id]["name"]
-        with self._connect("BEGIN IMMEDIATE") as conn:
-            if conn.execute(
-                "SELECT 1 FROM leave_event WHERE shift_id = ? AND employee_id = ?", (shift_id, employee_id)
-            ).fetchone():
-                return f"{name}在该班段的请假已登记。"
-            if expected_slots is not None:
-                assigned = [row["id"] for row in self._assigned_roles(conn, shift_id, employee_id)]
-                if assigned != expected_slots:
-                    raise ValueError("班表已变化，请重新预览后确认请假。")
-            result = conn.execute(
-                "INSERT INTO leave_event(shift_id, employee_id, note) VALUES (?, ?, ?)",
-                (shift_id, employee_id, note.strip()),
-            )
-            self._log(conn, "leave", f"{name}的请假已登记", detail={"shift": shift_id, "note": note.strip()})
-            baseline = self._snapshot(conn, shift)
-            for person in baseline["team"]:
-                if person["employee_id"] == employee_id:
-                    weekly = self._weekly(conn, employee_id, shift)
-                    conn.execute("UPDATE slot SET employee_id = NULL WHERE id = ?", (person["slot_id"],))
-                    vacancy = conn.execute(
-                        "INSERT INTO vacancy(slot_id, leave_id, baseline, departed_minutes) VALUES (?, ?, ?, ?)",
-                        (person["slot_id"], result.lastrowid, json.dumps(baseline, ensure_ascii=False), weekly),
-                    )
-                    self._log(conn, "vacancy", f"缺少 1 名{ROLES[person['role']]}", vacancy.lastrowid)
-            self._refresh_open(conn, shift)
+        if conn.execute(
+            "SELECT 1 FROM leave_event WHERE shift_id = ? AND employee_id = ?", (shift_id, employee_id)
+        ).fetchone():
+            return f"{name}在该班段的请假已登记。"
+        if expected_slots is not None:
+            assigned = [row["id"] for row in self._assigned_roles(conn, shift_id, employee_id)]
+            if assigned != expected_slots:
+                raise ValueError("班表已变化，请重新预览后确认请假。")
+        result = conn.execute(
+            "INSERT INTO leave_event(shift_id, employee_id, note) VALUES (?, ?, ?)",
+            (shift_id, employee_id, note.strip()),
+        )
+        self._log(conn, "leave", f"{name}的请假已登记", detail={"shift": shift_id, "note": note.strip()})
+        baseline = self._snapshot(conn, shift)
+        for person in baseline["team"]:
+            if person["employee_id"] == employee_id:
+                weekly = self._weekly(conn, employee_id, shift)
+                conn.execute("UPDATE slot SET employee_id = NULL WHERE id = ?", (person["slot_id"],))
+                vacancy = conn.execute(
+                    "INSERT INTO vacancy(slot_id, leave_id, baseline, departed_minutes) VALUES (?, ?, ?, ?)",
+                    (person["slot_id"], result.lastrowid, json.dumps(baseline, ensure_ascii=False), weekly),
+                )
+                self._log(conn, "vacancy", f"缺少 1 名{ROLES[person['role']]}", vacancy.lastrowid)
+        self._refresh_open(conn, shift)
         return f"已登记{name}的请假。"
 
     def reply(self, invitation_id, accepted, note=""):
         with self._connect("BEGIN IMMEDIATE") as conn:
-            entry = conn.execute(
-                """SELECT i.*, v.baseline, v.departed_minutes, v.slot_id, v.status AS vacancy_status,
-                          s.shift_id, s.role, s.employee_id AS assigned, l.employee_id AS departed
-                   FROM invitation i JOIN vacancy v ON v.id = i.vacancy_id
-                   JOIN slot s ON s.id = v.slot_id JOIN leave_event l ON l.id = v.leave_id WHERE i.id = ?""",
-                (invitation_id,),
-            ).fetchone()
-            if not entry:
-                raise ValueError("找不到这条邀请。")
-            current_result = {
-                "accepted": "这条邀请已同意，班表已保存。", "declined": "这条邀请已记录为拒绝。",
-                "invalid": "这条邀请已失效，请查看当前候补。",
-            }
-            if entry["status"] != "pending":
-                return current_result[entry["status"]]
-            if entry["vacancy_status"] != "waiting" or entry["assigned"] is not None:
-                return current_result["invalid"]
+            return self._reply(conn, invitation_id, accepted, note)
 
-            shift = self.shifts[entry["shift_id"]]
-            vacancy_id = entry["vacancy_id"]
-            employee_id = entry["employee_id"]
-            name = self.employees[employee_id]["name"]
-            if not accepted:
-                conn.execute("UPDATE invitation SET status = 'declined', note = ? WHERE id = ?", (note.strip(), invitation_id))
-                self._log(conn, "declined", f"{name}拒绝接班", vacancy_id, {"reason": note.strip()})
-                self._refresh_open(conn, shift)
-                return current_result["declined"]
+    def _reply(self, conn, invitation_id, accepted, note):
+        entry = conn.execute(
+            """SELECT i.*, v.baseline, v.departed_minutes, v.slot_id, v.status AS vacancy_status,
+                      s.shift_id, s.role, s.employee_id AS assigned, l.employee_id AS departed
+               FROM invitation i JOIN vacancy v ON v.id = i.vacancy_id
+               JOIN slot s ON s.id = v.slot_id JOIN leave_event l ON l.id = v.leave_id WHERE i.id = ?""",
+            (invitation_id,),
+        ).fetchone()
+        if not entry:
+            raise ValueError("找不到这条邀请。")
+        current_result = {
+            "accepted": "这条邀请已同意，班表已保存。", "declined": "这条邀请已记录为拒绝。",
+            "invalid": "这条邀请已失效，请查看当前候补。",
+        }
+        if entry["status"] != "pending":
+            return current_result[entry["status"]]
+        if entry["vacancy_status"] != "waiting" or entry["assigned"] is not None:
+            return current_result["invalid"]
 
-            ranking = self._candidates(conn, shift, entry["role"])
-            candidate = next(row for row in ranking if row["id"] == employee_id)
-            if candidate["reasons"]:
-                self._refresh_open(conn, shift)
-                return current_result["invalid"]
-
-            conn.execute("UPDATE slot SET employee_id = ? WHERE id = ?", (employee_id, entry["slot_id"]))
-            conn.execute("UPDATE invitation SET status = 'accepted' WHERE id = ?", (invitation_id,))
-            self._log(conn, "accepted", f"{name}同意接班，已复核并写入班表", vacancy_id, ranking)
-            order = {
-                "store": self.rules["store"], "start": shift["start"], "end": shift["end"],
-                "vacancy_id": vacancy_id, "invitation_id": invitation_id,
-                "confirmed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "role": entry["role"], "before": json.loads(entry["baseline"]), "after": self._snapshot(conn, shift),
-                "weekly": [
-                    {"name": self.employees[entry["departed"]]["name"], "before": entry["departed_minutes"],
-                     "after": self._weekly(conn, entry["departed"], shift)},
-                    {"name": name, "before": candidate["current_minutes"], "after": candidate["projected_minutes"]},
-                ],
-                "candidate": candidate,
-            }
-            conn.execute(
-                "UPDATE vacancy SET status = 'filled', change_order = ? WHERE id = ?",
-                (json.dumps(order, ensure_ascii=False), vacancy_id),
-            )
+        shift = self.shifts[entry["shift_id"]]
+        vacancy_id = entry["vacancy_id"]
+        employee_id = entry["employee_id"]
+        name = self.employees[employee_id]["name"]
+        if not accepted:
+            conn.execute("UPDATE invitation SET status = 'declined', note = ? WHERE id = ?", (note.strip(), invitation_id))
+            self._log(conn, "declined", f"{name}拒绝接班", vacancy_id, {"reason": note.strip()})
             self._refresh_open(conn, shift)
-            return current_result["accepted"]
+            return current_result["declined"]
+
+        ranking = self._candidates(conn, shift, entry["role"])
+        candidate = next(row for row in ranking if row["id"] == employee_id)
+        if candidate["reasons"]:
+            self._refresh_open(conn, shift)
+            return current_result["invalid"]
+
+        conn.execute("UPDATE slot SET employee_id = ? WHERE id = ?", (employee_id, entry["slot_id"]))
+        conn.execute("UPDATE invitation SET status = 'accepted' WHERE id = ?", (invitation_id,))
+        self._log(conn, "accepted", f"{name}同意接班，已复核并写入班表", vacancy_id, ranking)
+        order = {
+            "store": self.rules["store"], "start": shift["start"], "end": shift["end"],
+            "vacancy_id": vacancy_id, "invitation_id": invitation_id,
+            "confirmed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "role": entry["role"], "before": json.loads(entry["baseline"]), "after": self._snapshot(conn, shift),
+            "weekly": [
+                {"name": self.employees[entry["departed"]]["name"], "before": entry["departed_minutes"],
+                 "after": self._weekly(conn, entry["departed"], shift)},
+                {"name": name, "before": candidate["current_minutes"], "after": candidate["projected_minutes"]},
+            ],
+            "candidate": candidate,
+        }
+        conn.execute(
+            "UPDATE vacancy SET status = 'filled', change_order = ? WHERE id = ?",
+            (json.dumps(order, ensure_ascii=False), vacancy_id),
+        )
+        self._refresh_open(conn, shift)
+        return current_result["accepted"]
 
     def decide(self, vacancy_id, approved, plan="borrow"):
+        with self._connect("BEGIN IMMEDIATE") as conn:
+            return self._decide(conn, vacancy_id, approved, plan)
+
+    def _decide(self, conn, vacancy_id, approved, plan):
         if approved and plan not in APPROVAL_PLANS:
             raise ValueError("请选择有效的应急预案。")
-        with self._connect("BEGIN IMMEDIATE") as conn:
-            status = "approved" if approved else "denied"
-            changed = conn.execute(
-                "UPDATE vacancy SET status = ? WHERE id = ? AND status = 'manager'", (status, vacancy_id)
+        status = "approved" if approved else "denied"
+        changed = conn.execute(
+            "UPDATE vacancy SET status = ? WHERE id = ? AND status = 'manager'", (status, vacancy_id)
+        )
+        if changed.rowcount:
+            message = (
+                f"店长已批准「{APPROVAL_PLANS[plan]['title']}」，缺口仍待补"
+                if approved else "店长驳回应急预案，缺口仍待处理"
             )
-            if changed.rowcount:
-                message = (
-                    f"店长已批准「{APPROVAL_PLANS[plan]['title']}」，缺口仍待补"
-                    if approved else "店长驳回应急预案，缺口仍待处理"
-                )
-                self._log(conn, status, message, vacancy_id, {"plan": plan} if approved else None)
-                return message
-            return "该预案已处理或不在待审批状态。"
+            self._log(conn, status, message, vacancy_id, {"plan": plan} if approved else None)
+            return message
+        return "该预案已处理或不在待审批状态。"
 
     def board(self, shift_id):
-        shift = self.shifts[shift_id]
         with self._connect("BEGIN") as conn:
-            cases = []
-            for row in conn.execute(
-                """SELECT v.*, s.role, l.employee_id AS departed, l.note FROM vacancy v
-                   JOIN slot s ON s.id = v.slot_id JOIN leave_event l ON l.id = v.leave_id
-                   WHERE s.shift_id = ? ORDER BY v.id DESC""",
-                (shift_id,),
-            ):
-                case = dict(row)
-                case["baseline"] = json.loads(row["baseline"])
-                case["change_order"] = json.loads(row["change_order"]) if row["change_order"] else None
-                case["invitations"] = [dict(invite) for invite in conn.execute(
-                    "SELECT * FROM invitation WHERE vacancy_id = ? ORDER BY id", (row["id"],)
-                )]
-                last_ranking = conn.execute(
-                    "SELECT detail FROM audit WHERE vacancy_id = ? AND kind IN ('ranking', 'accepted') ORDER BY id DESC LIMIT 1",
+            return self._board(conn, shift_id)
+
+    def _board(self, conn, shift_id):
+        shift = self.shifts[shift_id]
+        cases = []
+        for row in conn.execute(
+            """SELECT v.*, s.role, l.employee_id AS departed, l.note FROM vacancy v
+               JOIN slot s ON s.id = v.slot_id JOIN leave_event l ON l.id = v.leave_id
+               WHERE s.shift_id = ? ORDER BY v.id DESC""",
+            (shift_id,),
+        ):
+            case = dict(row)
+            case["baseline"] = json.loads(row["baseline"])
+            case["change_order"] = json.loads(row["change_order"]) if row["change_order"] else None
+            case["invitations"] = [dict(invite) for invite in conn.execute(
+                "SELECT * FROM invitation WHERE vacancy_id = ? ORDER BY id", (row["id"],)
+            )]
+            last_ranking = conn.execute(
+                "SELECT detail FROM audit WHERE vacancy_id = ? AND kind IN ('ranking', 'accepted') ORDER BY id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            case["ranking"] = json.loads(last_ranking["detail"]) if last_ranking else []
+            plan = conn.execute(
+                "SELECT detail FROM audit WHERE vacancy_id = ? AND kind = 'escalate'", (row["id"],)
+            ).fetchone()
+            case["contingency"] = json.loads(plan["detail"]) if plan and plan["detail"] else None
+            case["approved_plan"] = None
+            if row["status"] == "approved":
+                approval = conn.execute(
+                    "SELECT detail FROM audit WHERE vacancy_id = ? AND kind = 'approved' ORDER BY id DESC LIMIT 1",
                     (row["id"],),
                 ).fetchone()
-                case["ranking"] = json.loads(last_ranking["detail"]) if last_ranking else []
-                plan = conn.execute(
-                    "SELECT detail FROM audit WHERE vacancy_id = ? AND kind = 'escalate'", (row["id"],)
-                ).fetchone()
-                case["contingency"] = json.loads(plan["detail"]) if plan and plan["detail"] else None
-                case["approved_plan"] = None
-                if row["status"] == "approved":
-                    approval = conn.execute(
-                        "SELECT detail FROM audit WHERE vacancy_id = ? AND kind = 'approved' ORDER BY id DESC LIMIT 1",
-                        (row["id"],),
-                    ).fetchone()
-                    # Older approvals had only one option and stored no plan key.
-                    case["approved_plan"] = json.loads(approval["detail"])["plan"] if approval and approval["detail"] else "borrow"
-                cases.append(case)
-            return {
-                "current": self._snapshot(conn, shift), "cases": cases,
-                "weekly": {employee_id: self._weekly(conn, employee_id, shift) for employee_id in self.employees},
-                "audit": [dict(row) for row in conn.execute("SELECT * FROM audit ORDER BY id DESC")],
-            }
+                # Older approvals had only one option and stored no plan key.
+                case["approved_plan"] = json.loads(approval["detail"])["plan"] if approval and approval["detail"] else "borrow"
+            cases.append(case)
+        return {
+            "current": self._snapshot(conn, shift), "cases": cases,
+            "weekly": {employee_id: self._weekly(conn, employee_id, shift) for employee_id in self.employees},
+            "audit": [dict(row) for row in conn.execute("SELECT * FROM audit ORDER BY id DESC")],
+        }

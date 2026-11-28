@@ -6,7 +6,12 @@ from datetime import date, datetime, timedelta
 from urllib.request import Request, urlopen
 
 
-_CLOCK = re.compile(r"(?<!\d)(\d{1,2})\s*(?::(\d{2})(?!\d)|[点时時](?:\s*(半|\d{1,2}\s*分))?)")
+_CHINESE_DIGITS = "零〇一二两三四五六七八九十"
+_TIME_NUMBER = rf"(?:\d{{1,2}}|[{_CHINESE_DIGITS}]+)"
+_CLOCK = re.compile(
+    rf"(?<!\d)(\d{{1,2}})\s*:(\d{{2}})(?!\d)|"
+    rf"(?<![\d{_CHINESE_DIGITS}])({_TIME_NUMBER})\s*[点时時](?:\s*(半|{_TIME_NUMBER}\s*分))?"
+)
 _RANGE_JOIN = re.compile(r"\s*(?:到|至|[-–—~～])\s*")
 _WEEKDAY = re.compile(r"(?:(上|下|本|这)(?:个)?)?(?:周|星期)([一二三四五六日天])")
 
@@ -28,10 +33,12 @@ def _employee_id(agent, text, selected=None, extracted=None):
     return people[0]
 
 
-def _dates(text, reference):
+def _date_candidates(text, reference):
     dates = {date.fromisoformat(value) for value in re.findall(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)", text)}
+    for year, month, day in re.findall(r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})(?:日|号)", text):
+        dates.add(date(int(year or reference.year), int(month), int(day)))
     for pattern, days in (("昨天|昨早", -1), ("今天|今日|今早|今晚", 0),
-                          ("明[天日早晨晚]|次日", 1), ("后天", 2)):
+                          ("明[天日早晨晚儿]|次日", 1), ("后天", 2)):
         if re.search(pattern, text):
             dates.add(reference + timedelta(days=days))
     monday = reference - timedelta(days=reference.weekday())
@@ -42,9 +49,28 @@ def _dates(text, reference):
             dates.add(monday + timedelta(days=weekday + offset))
         else:
             dates.add(reference + timedelta(days=(weekday - reference.weekday()) % 7))
+    return dates
+
+
+def _dates(text, reference):
+    dates = _date_candidates(text, reference)
     if len(dates) != 1:
         raise ValueError("请提供一个明确日期，例如「明早」或「周六早班」。")
     return dates.pop().isoformat()
+
+
+def _time_number(value):
+    if value.isdigit():
+        return int(value)
+    digits = dict(zip("零〇一二两三四五六七八九", (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
+    if "十" in value:
+        tens, ones = value.split("十", 1)
+        if (tens and tens not in digits) or (ones and ones not in digits):
+            raise ValueError("请用数字填写明确的班次时间。")
+        return (digits[tens] if tens else 1) * 10 + digits.get(ones, 0)
+    if value not in digits:
+        raise ValueError("请用数字填写明确的班次时间。")
+    return digits[value]
 
 
 def _time_range(text):
@@ -53,19 +79,21 @@ def _time_range(text):
         return None
     if len(clocks) != 2 or not _RANGE_JOIN.fullmatch(text[clocks[0].end():clocks[1].start()]):
         raise ValueError("请写出完整起止时间，例如 08:00–12:00。")
-    times = []
-    for clock in clocks:
-        hour, minute, chinese = clock.groups()
-        mins = 30 if chinese == "半" else int(minute or (chinese or "0").removesuffix("分").strip())
-        if int(hour) > 23 or mins > 59:
-            raise ValueError("请使用有效的 24 小时制时间。")
-        times.append(f"{int(hour):02}:{mins:02}")
-    return tuple(times)
+    return tuple(_clock_time(clock) for clock in clocks)
+
+
+def _clock_time(clock):
+    clock_hour, minute, word_hour, chinese = clock.groups()
+    hour = _time_number(clock_hour or word_hour)
+    mins = 30 if chinese == "半" else _time_number(minute or (chinese or "0").removesuffix("分").strip())
+    if hour > 23 or mins > 59:
+        raise ValueError("请使用有效的 24 小时制时间。")
+    return f"{hour:02}:{mins:02}"
 
 
 def _period(text):
     periods = [period for period, pattern in (
-        ("morning", "早班|早上|上午|明早|明晨|今早|昨早"),
+        ("morning", "早班|早上|上午|明早|明晨|今早|昨早|开店那班"),
         ("afternoon", "下午|午班"), ("evening", "晚班|晚上|明晚|今晚"),
     ) if re.search(pattern, text)]
     if len(periods) > 1:
@@ -73,19 +101,20 @@ def _period(text):
     return periods[0] if periods else None
 
 
-def _match_shift(agent, day, time_range=None, period=None):
-    def same_period(shift):
-        hour = int(shift["start"][11:13])
-        return period is None or {
-            "morning": hour < 12, "afternoon": 12 <= hour < 18,
-            "evening": hour >= 18, "later": hour >= 12,
-        }.get(period, False)
+def _same_period(shift, period):
+    hour = int(shift["start"][11:13])
+    return period is None or {
+        "morning": hour < 12, "afternoon": 12 <= hour < 18,
+        "evening": hour >= 18, "later": hour >= 12,
+    }.get(period, False)
 
+
+def _match_shift(agent, day, time_range=None, period=None):
     if not time_range and period not in ("morning", "afternoon", "evening", "later"):
         raise ValueError("请补充早班、晚班或完整起止时间。")
     shifts = [
         row["id"] for row in agent.peaks
-        if row["start"][:10] == day and same_period(row)
+        if row["start"][:10] == day and _same_period(row, period)
         and (not time_range or (row["start"][11:16], row["end"][11:16]) == tuple(time_range))
     ]
     if len(shifts) != 1:
@@ -93,8 +122,24 @@ def _match_shift(agent, day, time_range=None, period=None):
     return shifts[0]
 
 
+def validate_mentioned_shift(agent, message, shift, *, allow_start_only=False, require_date=False):
+    """Any date or time stated in a chat reply must match the complete shift."""
+    text = unicodedata.normalize("NFKC", message)
+    reference = datetime.fromisoformat(agent.rules["demo_now"]).date()
+    days = _date_candidates(text, reference)
+    clocks = list(_CLOCK.finditer(text))
+    if allow_start_only and len(clocks) == 1:
+        same_hours = _clock_time(clocks[0]) == shift["start"][11:16]
+    else:
+        times = _time_range(text)
+        same_hours = not times or times == (shift["start"][11:16], shift["end"][11:16])
+    same_day = (not days and not require_date) or days == {date.fromisoformat(shift["start"][:10])}
+    if not (same_day and same_hours and _same_period(shift, _period(text))):
+        raise ValueError("消息中的日期或时段与待处理班次不一致。")
+
+
 def _local_event(agent, text, selected):
-    if "取消请假" in text or not any(word in text for word in ("请假", "来不了", "不能上班", "无法到岗")):
+    if "取消请假" in text or not any(word in text for word in ("请假", "来不了", "不能上班", "无法到岗", "撑不住")):
         raise ValueError("请写清请假意图，或按班段登记。")
     employee = _employee_id(agent, text, selected)
     reference = datetime.fromisoformat(agent.rules["demo_now"]).date()

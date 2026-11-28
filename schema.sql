@@ -41,3 +41,21 @@ CREATE TABLE IF NOT EXISTS audit (
     message TEXT NOT NULL,
     detail TEXT
 );
+
+CREATE TABLE IF NOT EXISTS chat_message (
+    id INTEGER PRIMARY KEY,
+    sender_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    request_id TEXT UNIQUE,
+    request_data TEXT,
+    shift_id TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_leave_draft (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    employee_id TEXT NOT NULL UNIQUE,
+    shift_id TEXT NOT NULL,
+    note TEXT NOT NULL,
+    expected_slots TEXT NOT NULL
+);
