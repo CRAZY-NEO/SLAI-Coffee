@@ -1,0 +1,194 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const yuan = fen => "¥" + (fen / 100).toFixed(2);
+const hrs = min => min == null ? "待核实" : Math.floor(min/60) + " h" + (min%60 ? " " + min%60 + " min" : "");
+const short = id => esc(id.slice(0,8));
+let state, tab = "shift", ticket = null, editVersion, configRevision = 0, refreshSeq = 0, timer;
+const nameOf = id => id === "manager" ? "店长" : id === "agent" ? "排班助手" : state.people.find(p => p.id === id)?.name || id;
+const speaker = () => $("speaker").value;
+const badge = (s, warn=false) => '<span class="tag'+(warn?' warn':'')+'">'+esc(s)+'</span>';
+const button = (label, action, id="", cls="mini") => '<button class="'+cls+'" data-action="'+esc(action)+'" data-id="'+esc(id)+'">'+esc(label)+'</button>';
+const table = (head, body) => '<div class="tablewrap"><table><thead><tr>'+head.map(c=>'<th>'+esc(c)+'</th>').join("")+'</tr></thead><tbody>'+body.map(row=>'<tr>'+row.map(c=>'<td>'+c+'</td>').join("")+'</tr>').join("")+'</tbody></table></div>';
+const block = (title, content) => '<section class="block"><div class="sectionhead"><h3>'+esc(title)+'</h3></div>'+content+'</section>';
+const empty = s => '<p class="empty">'+esc(s)+'</p>';
+const details = (label, html) => '<details><summary>'+esc(label)+'</summary>'+html+'</details>';
+const facts = pairs => '<dl class="kv">'+pairs.map(([a,b])=>'<dt>'+esc(a)+'</dt><dd>'+esc(b)+'</dd>').join("")+'</dl>';
+
+function notice(s){
+  clearTimeout(timer); $("notice").textContent=s; $("notice").hidden=false;
+  timer=setTimeout(()=>{$("notice").hidden=true;},4500);
+}
+async function post(path, data){
+  const response=await fetch("/api/"+path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+  const value=await response.json();
+  if(!response.ok) throw Error(value.error || "请求失败");
+  return value;
+}
+async function refresh(){
+  const seq=++refreshSeq;
+  const response=await fetch("/api/state");
+  if(!response.ok) throw Error("无法读取门店数据");
+  const next=await response.json();
+  if(seq!==refreshSeq || JSON.stringify(next)===JSON.stringify(state)) return;
+  state=next;
+  if(!$("speaker").options.length){
+    $("speaker").innerHTML=state.people.map(p=>'<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>').join("")+'<option value="manager">店长</option>';
+  }
+  render();
+}
+function render(){
+  $("mode").textContent="模拟群聊 · "+state.settings.mode+(state.settings.model?" / "+state.settings.model:"");
+  const feed=$("feed"), nearEnd=feed.scrollHeight-feed.scrollTop-feed.clientHeight<65;
+  const welcome='<div class="msg"><span class="avatar bot">助</span><div><p class="meta">排班助手 · 周五 20:00</p><div class="bubble">周六早班已排定。需要请假的同事，请在群里说明日期和时段。</div></div></div>';
+  feed.innerHTML=welcome+state.messages.map(m=>{
+    const name=nameOf(m.sender), bot=m.sender==="agent", mine=m.sender===speaker();
+    const meta=bot?"":' · '+esc(m.source)+' · '+esc(m.status)+' · #'+short(m.id);
+    const failure=m.status==="待重试"?state.calls.find(c=>c.message===m.id && c.result!=="旧响应已忽略"):null;
+    return '<div class="msg '+(mine?"mine":"")+'"><span class="avatar '+(bot?"bot":"")+'">'+esc(bot?"助":name[0])+'</span><div><p class="meta">'+esc(name)+meta+'</p><div class="bubble">'+esc(m.text)+'</div>'+
+      (m.status==="待重试"?'<small>'+esc(failure?.result || "解析中断，可重试")+'</small> '+button("重试此消息","retry",m.id):"")+'</div></div>';
+  }).join("");
+  if(nearEnd) feed.scrollTop=feed.scrollHeight;
+  const me=speaker(), leave=state.cases.find(c=>c.employee===me && c.status==="待本人确认");
+  const offer=state.offers.find(o=>o.employee===me && o.status==="待回复");
+  const pending=state.offers.find(o=>o.status==="待回复");
+  let quick=button("查班表","询问班表");
+  if(leave) quick+=button("确认整班请假","确认请假",leave.id);
+  else if(state.roster.some(s=>s.employee===me)) quick+=button("请假周六早班","申请请假");
+  if(offer) quick+=button("接受整班","接受邀约",offer.id)+button("拒绝邀约","拒绝邀约",offer.id);
+  if(!offer && pending) quick+=button("切换为"+nameOf(pending.employee),"switch",pending.employee);
+  if(me!=="manager" && state.approvals.some(a=>a.status==="待审批")) quick+=button("切换为店长","switch","manager");
+  $("quick").innerHTML=quick;
+  $("coverage").innerHTML=state.coverage.map(d=>'<div class="metric '+(d.filled<d.needed?"short":"")+'"><span>'+esc(d.role)+(d.filled<d.needed?" · 待补":"")+'</span><b>'+d.filled+' / '+d.needed+'</b></div>').join("");
+  desk();
+}
+function shiftTable(team){
+  return table(["在岗员工","岗位","时段"],team.map(s=>[esc(s.name),esc(s.role),esc(s.start.slice(11)+"–"+s.end.slice(11))]));
+}
+function shiftView(){
+  return block("当前有效班表",shiftTable(state.roster))+
+    block("员工档案",table(["员工","岗位","时薪","本周已排"],state.people.map(p=>[esc(p.name),esc(p.role),p.rate==null?"待核实":yuan(p.rate),hrs(p.minutes)])))+
+    details("查看资质与空闲时段",table(["员工","资深 / 持证","空闲时段"],state.people.map(p=>[esc(p.name),[p.senior,p.cert].map(v=>v==null?"待核实":v?"是":"否").join(" / "),esc(p.free_start?.slice(5).replace("T"," ")+"–"+p.free_end?.slice(11))])));
+}
+function ranking(event){
+  const entries=event.data.ranking, eligible=entries.filter(r=>!r.reasons.length);
+  return '<p class="note">规则 v'+event.data.rule+' · 报价基线为当前待补班表</p>'+
+    (eligible.length?table(["顺位 / 员工","周工时","新增加班","补班报价"],eligible.map((r,i)=>[(i+1)+" · "+esc(r.name),hrs(r.before)+" → "+hrs(r.after),hrs(r.overtime),yuan(r.pay)])):empty("本轮无合格候选"))+
+    details("排除依据（"+(entries.length-eligible.length)+"）",entries.filter(r=>r.reasons.length).map(r=>'<p class="note"><b>'+esc(r.name)+'</b> · '+esc(r.reasons.join("；"))+'</p>').join(""));
+}
+function caseView(){
+  if(!state.cases.length) return empty("暂无请假。以林晓身份发送「店长，我发烧了，明早来不了」即可开始。");
+  return state.cases.map(c=>{
+    const events=state.audit.filter(e=>e.case_id===c.id), last=events.find(e=>e.data.ranking);
+    const offers=state.offers.filter(o=>o.case_id===c.id).reverse(), approval=state.approvals.find(a=>a.case_id===c.id);
+    return '<article class="case"><div class="sectionhead"><h3>'+esc(nameOf(c.employee))+' · '+esc(c.role)+'</h3>'+badge(c.status,c.status!=="已补位")+'</div>'+
+      '<p class="note">'+esc(state.period)+'<br>请假说明 · '+esc(c.reason)+'</p>'+
+      (offers.length?table(["受邀人","邀约状态","回复说明"],offers.map(o=>[esc(nameOf(o.employee)),esc(o.status),esc(o.reason||"—")])):"")+
+      (approval?'<p class="note">跨店借调 · '+esc(approval.status)+'</p>'+(approval.status==="待审批"?(speaker()==="manager"?button("批准借调","approve",approval.id)+button("驳回","deny",approval.id):button("切换店长审批","switch","manager")):""):"")+
+      (last?ranking(last):"")+'</article>';
+  }).join("");
+}
+function orderView(){
+  const orders=state.cases.map(c=>c.order).filter(Boolean);
+  if(!orders.length) return empty("接班人接受整班并通过复核后，这里将显示排班变更单。");
+  return orders.map(o=>{
+    const r=o.replacement;
+    return '<article class="receipt"><div class="sectionhead"><small>变更单 #'+short(o.case_id)+'</small>'+badge(o.status)+'</div><h3>'+esc(o.old_name)+' → '+esc(o.new_name)+'</h3><p class="sub">'+esc(o.time+" · "+o.role)+'</p>'+
+      facts([["原排班工资",yuan(o.original.pay)],["原员工周工时",hrs(o.original.after)+" → "+hrs(o.original.before)],["接班人周工时",hrs(r.before)+" → "+hrs(r.after)],["正常 / 加班",hrs(r.regular)+" / "+hrs(r.overtime)],["基础工资 + 加班溢价",yuan(r.base)+" + "+yuan(r.premium)],["补班排班工资",yuan(r.pay)],["原班 / 补班规则","v"+o.original_rule+" / v"+o.rule.version]])+
+      '<div class="sectionhead"><small>相对事件前原班表</small><b class="amount">'+(o.delta<0?"节省 ":o.delta>0?"增加 ":"持平 ")+yuan(Math.abs(o.delta))+'</b></div>'+
+      details("事件前后班表与覆盖",shiftTable(o.before)+shiftTable(o.after)+'<p class="note">'+o.coverage.map(c=>esc(c.role)+" "+c.filled+"/"+c.needed).join(" · ")+'</p>')+
+      details("邀约与拦截记录",o.audit.filter(e=>e.data.ranking || e.kind==="拒绝邀约").map(e=>e.data.ranking?ranking(e):'<p class="note">'+esc(nameOf(e.data.employee)+" · "+e.data.reason)+'</p>').join(""))+
+      button("导出变更单 JSON","export",o.case_id)+'</article>';
+  }).join("");
+}
+function logs(){
+  return block("模型与消息调用记录",state.calls.length?table(["消息 / 来源","模型 / 耗时","意图 / 结果"],state.calls.map(c=>[
+    '<span title="'+esc(c.message)+'">'+short(c.message)+'</span><br>'+esc(c.source),esc(c.model||"—")+"<br>"+c.ms+" ms",esc(c.intent||"—")+"<br>"+esc(c.result)])):empty("尚无消息调用。"))+
+    block("决策日志",state.audit.length?state.audit.map(e=>'<div class="logline"><b>'+esc(e.kind)+'</b><small>消息或操作 #'+short(e.message)+' · '+esc(e.at)+'</small>'+
+      (e.data.ranking?details("查看当次排序与排除依据",ranking(e)):details("查看事件数据",'<pre>'+esc(JSON.stringify(e.data,null,2))+'</pre>'))+'</div>').join(""):empty("尚无业务事件。"));
+}
+function ruleView(){
+  const p=state.rules;
+  return block("门店实训规则 v"+p.version,facts([["计时周期","上海时间 · 周一至下周一"],["周正常工时阈值",hrs(p.threshold)],["单人周上限",hrs(p.cap)],["加班倍率",p.multiplier+" 倍"],["整班最低配置","1 名持证资深咖啡师 + 2 名兼职"]])+
+    '<p class="note">合格员工先按补班报价排序，同价时依次比较新增加班分钟和员工编号。报价合计四舍五入到分，包含基础工资与加班溢价。</p>'+
+    (speaker()==="manager"?button("编辑规则","editrules"):button("切换店长维护规则","switch","manager")));
+}
+function desk(){
+  document.querySelectorAll("[data-tab]").forEach(b=>b.classList.toggle("on",b.dataset.tab===tab));
+  $("deskbody").innerHTML=({shift:shiftView,cases:caseView,orders:orderView,log:logs,rules:ruleView})[tab]();
+}
+async function send(action, target){
+  const body=action?({"申请请假":"申请请假周六早班","确认请假":"确认周六 07:00–11:00 整班请假","接受邀约":"接受周六 07:00–11:00 整班邀约","拒绝邀约":"拒绝整班邀约","询问班表":"查询周六早班班表"})[action]:$("body").value.trim();
+  if(!body) return;
+  if(!action) $("body").value="";
+  const req={message_id:crypto.randomUUID(),sender_id:speaker(),chat_id:"coffee-shanghai",sent_at:new Date().toISOString(),text:body};
+  if(action) Object.assign(req,{action,target});
+  try{
+    const result=await post("message",req);
+    if(result.status==="待重试") notice(result.result);
+    await refresh();
+    if(action==="接受邀约" && state.cases.some(c=>c.order?.message===req.message_id)) tab="orders";
+    else if(action==="确认请假" || action==="拒绝邀约") tab="cases";
+    desk(); $("feed").scrollTop=$("feed").scrollHeight;
+  }catch(e){if(!action && !$("body").value) $("body").value=body; notice(e.message);}
+}
+$("composer").onsubmit=e=>{e.preventDefault();send();};
+$("body").onkeydown=e=>{if(e.key==="Enter" && !e.shiftKey && !e.isComposing && e.keyCode!==229){e.preventDefault();send();}};
+$("speaker").onchange=render;
+document.addEventListener("click",async e=>{
+  const b=e.target.closest("button"); if(!b) return;
+  if(b.dataset.tab){tab=b.dataset.tab;desk();return;}
+  const action=b.dataset.action, id=b.dataset.id; if(!action) return;
+  try{
+    if(action==="switch"){$("speaker").value=id;render();return;}
+    if(action==="retry"){await post("retry",{message_id:id});await refresh();return;}
+    if(action==="approve" || action==="deny"){await post("review",{id,sender_id:speaker(),approve:action==="approve"});await refresh();return;}
+    if(action==="editrules"){
+      for(const k of ["threshold","cap","multiplier"]) $(k).value=state.rules[k];
+      editVersion=state.rules.version;$("rulebox").showModal();return;
+    }
+    if(action==="export"){
+      const order=state.cases.find(c=>c.id===id).order;
+      const url=URL.createObjectURL(new Blob([JSON.stringify(order,null,2)],{type:"application/json"}));
+      const a=document.createElement("a");a.href=url;a.download="排班变更单-"+id.slice(0,8)+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1500);return;
+    }
+    await send(action,id);
+  }catch(err){notice(err.message);}
+});
+$("ruleform").onsubmit=async e=>{
+  e.preventDefault();
+  try{await post("rules",{sender_id:speaker(),version:editVersion,threshold:Number($("threshold").value),cap:Number($("cap").value),multiplier:$("multiplier").value});$("rulebox").close();await refresh();}catch(err){notice(err.message);}
+};
+function invalidate(){
+  configRevision++;ticket=null;$("testresult").textContent="";
+  $("online").hidden=$("modelmode").value!=="online";
+  $("keylabel").hidden=$("credential").value==="backend";
+  $("apply").disabled=!$("online").hidden;
+}
+$("settings").onclick=()=>{
+  $("modelmode").value=state.settings.mode==="真实模型"?"online":"offline";
+  $("preset").value="";$("base").value=state.settings.base;$("modelid").value=state.settings.model;
+  $("key").value="";invalidate();$("testresult").textContent=state.settings.configured?"当前凭据已配置":"";
+  $("model").showModal();
+};
+$("model").onclose=()=>{$("key").value="";invalidate();};
+for(const k of ["modelmode","modelid","key","credential"]) $(k).oninput=invalidate;
+$("base").oninput=()=>{$("key").value="";$("preset").value="";invalidate();};
+$("preset").onchange=()=>{$("base").value=$("preset").value;$("key").value="";invalidate();};
+$("test").onclick=async ()=>{
+  invalidate();const revision=configRevision;
+  const data={base:$("base").value,model:$("modelid").value,key:$("key").value,backend:$("credential").value==="backend"};
+  $("key").value="";$("test").disabled=true;$("testresult").textContent="正在测试虚构样例…";
+  try{const r=await post("test",data);if(revision!==configRevision)return;ticket=r.ticket;$("apply").disabled=false;$("testresult").textContent="已配置 · "+r.model+" · "+r.intent+" · "+r.ms+" ms";}
+  catch(e){if(revision===configRevision)$("testresult").textContent=e.message;}finally{$("test").disabled=false;}
+};
+$("apply").onclick=async()=>{
+  try{await post("apply",{mode:$("modelmode").value,ticket});$("model").close();await refresh();notice("配置已应用");}catch(e){$("testresult").textContent=e.message;}
+};
+$("reset").onclick=()=>$("resetbox").showModal();
+$("cancelreset").onclick=()=>$("resetbox").close();
+$("doreset").onclick=async()=>{
+  try{await post("reset",{});$("speaker").value="E01";tab="shift";$("resetbox").close();await refresh();render();}catch(e){notice(e.message);}
+};
+refresh().catch(e=>notice(e.message));
+setInterval(()=>{if(!document.hidden)refresh().catch(e=>notice(e.message));},1000);
