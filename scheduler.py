@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 from collections import Counter
 from contextlib import contextmanager
@@ -9,6 +10,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 ROLES = {"senior": "持证资深咖啡师", "part_time": "兼职", "barista": "普通咖啡师"}
+STATUSES = {
+    "waiting": "待员工回复", "manager": "待店长审批", "approved": "预案已批，缺口待补",
+    "denied": "预案驳回，待处置", "filled": "已补班",
+}
+APPROVAL_PLANS = {
+    "borrow": {
+        "title": "跨店借调",
+        "action": "联系邻店，协调具备资质、整段可用且工时合规的借调人员。",
+    },
+    "reduced": {
+        "title": "临时暂停复杂饮品",
+        "action": "由店长确认限售饮品和时段。班表继续显示缺口，仍按最低岗位配置检查。",
+    },
+}
+
+
+def demo_database(demo_id="default"):
+    return Path(os.environ.get("SLAI_RUNTIME_DIR", ROOT / ".runtime")) / f"{demo_id}.sqlite3"
 
 
 def read_json(path):
@@ -179,10 +198,10 @@ class Scheduler:
             conn.execute("UPDATE vacancy SET status = 'manager' WHERE id = ?", (vacancy_id,))
             plan = {
                 "role": vacancy["role"], "start": shift["start"], "end": shift["end"],
-                "action": "协调具备相应资质、整段可用且工时合规的借调人员。",
+                "options": list(APPROVAL_PLANS),
                 "fallback": "开班前仍无人可补时，推迟该班段营业。",
             }
-            self._log(conn, "escalate", "候补已用尽，生成跨店借调预案并提交店长审批", vacancy_id, plan)
+            self._log(conn, "escalate", "候补已用尽，生成应急预案并提交店长审批", vacancy_id, plan)
 
     def _refresh_open(self, conn, shift):
         rows = conn.execute(
@@ -194,18 +213,46 @@ class Scheduler:
         for row in rows:
             self._advance(conn, shift, row)
 
-    def record_leave(self, shift_id, employee_id, note=""):
+    def _leave_target(self, shift_id, employee_id):
         shift = self.shifts.get(shift_id)
         if not shift or not shift.get("peak") or employee_id not in self.employees:
             raise ValueError("请选择演示高峰班段和有效员工。")
+        return shift
+
+    def _assigned_roles(self, conn, shift_id, employee_id):
+        return conn.execute(
+            "SELECT id, role FROM slot WHERE shift_id = ? AND employee_id = ? ORDER BY id",
+            (shift_id, employee_id),
+        ).fetchall()
+
+    def preview_leave(self, shift_id, employee_id):
+        """Capture the affected slots without changing the roster."""
+        shift = self._leave_target(shift_id, employee_id)
+        with self._connect() as conn:
+            assigned = self._assigned_roles(conn, shift_id, employee_id)
+        return {
+            "shift_id": shift_id, "employee_id": employee_id, "name": self.employees[employee_id]["name"],
+            "start": shift["start"], "end": shift["end"],
+            "expected_slots": [row["id"] for row in assigned],
+            "roles": [ROLES[row["role"]] for row in assigned],
+        }
+
+    def record_leave(self, shift_id, employee_id, note="", *, expected_slots=None):
+        shift = self._leave_target(shift_id, employee_id)
         name = self.employees[employee_id]["name"]
         with self._connect("BEGIN IMMEDIATE") as conn:
+            if conn.execute(
+                "SELECT 1 FROM leave_event WHERE shift_id = ? AND employee_id = ?", (shift_id, employee_id)
+            ).fetchone():
+                return f"{name}在该班段的请假已登记。"
+            if expected_slots is not None:
+                assigned = [row["id"] for row in self._assigned_roles(conn, shift_id, employee_id)]
+                if assigned != expected_slots:
+                    raise ValueError("班表已变化，请重新预览后确认请假。")
             result = conn.execute(
-                "INSERT OR IGNORE INTO leave_event(shift_id, employee_id, note) VALUES (?, ?, ?)",
+                "INSERT INTO leave_event(shift_id, employee_id, note) VALUES (?, ?, ?)",
                 (shift_id, employee_id, note.strip()),
             )
-            if not result.rowcount:
-                return f"{name}在该班段的请假已登记。"
             self._log(conn, "leave", f"{name}的请假已登记", detail={"shift": shift_id, "note": note.strip()})
             baseline = self._snapshot(conn, shift)
             for person in baseline["team"]:
@@ -278,15 +325,20 @@ class Scheduler:
             self._refresh_open(conn, shift)
             return current_result["accepted"]
 
-    def decide(self, vacancy_id, approved):
+    def decide(self, vacancy_id, approved, plan="borrow"):
+        if approved and plan not in APPROVAL_PLANS:
+            raise ValueError("请选择有效的应急预案。")
         with self._connect("BEGIN IMMEDIATE") as conn:
             status = "approved" if approved else "denied"
             changed = conn.execute(
                 "UPDATE vacancy SET status = ? WHERE id = ? AND status = 'manager'", (status, vacancy_id)
             )
             if changed.rowcount:
-                message = "店长已批准借调预案，待协调人选" if approved else "店长驳回借调预案，缺口仍待处理"
-                self._log(conn, status, message, vacancy_id)
+                message = (
+                    f"店长已批准「{APPROVAL_PLANS[plan]['title']}」，缺口仍待补"
+                    if approved else "店长驳回应急预案，缺口仍待处理"
+                )
+                self._log(conn, status, message, vacancy_id, {"plan": plan} if approved else None)
                 return message
             return "该预案已处理或不在待审批状态。"
 
@@ -295,7 +347,7 @@ class Scheduler:
         with self._connect("BEGIN") as conn:
             cases = []
             for row in conn.execute(
-                """SELECT v.*, s.role, l.employee_id AS departed FROM vacancy v
+                """SELECT v.*, s.role, l.employee_id AS departed, l.note FROM vacancy v
                    JOIN slot s ON s.id = v.slot_id JOIN leave_event l ON l.id = v.leave_id
                    WHERE s.shift_id = ? ORDER BY v.id DESC""",
                 (shift_id,),
@@ -315,6 +367,14 @@ class Scheduler:
                     "SELECT detail FROM audit WHERE vacancy_id = ? AND kind = 'escalate'", (row["id"],)
                 ).fetchone()
                 case["contingency"] = json.loads(plan["detail"]) if plan and plan["detail"] else None
+                case["approved_plan"] = None
+                if row["status"] == "approved":
+                    approval = conn.execute(
+                        "SELECT detail FROM audit WHERE vacancy_id = ? AND kind = 'approved' ORDER BY id DESC LIMIT 1",
+                        (row["id"],),
+                    ).fetchone()
+                    # Older approvals had only one option and stored no plan key.
+                    case["approved_plan"] = json.loads(approval["detail"])["plan"] if approval and approval["detail"] else "borrow"
                 cases.append(case)
             return {
                 "current": self._snapshot(conn, shift), "cases": cases,

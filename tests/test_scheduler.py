@@ -7,7 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from intake import parse_leave
+from cli import check_model
+from intake import confirm_leave, parse_leave, prepare_leave
 from scheduler import Scheduler
 
 
@@ -94,6 +95,38 @@ class DemoTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_leave(self.agent, "林岚和陈曦明早 8 点到 12 点请假")
 
+    def test_short_message_uses_selected_employee_and_exact_date(self):
+        self.assertEqual(parse_leave(self.agent, "发烧了，明早来不了", "E01", model_mode="local")[:2], (SHIFT, "E01"))
+        self.assertEqual(parse_leave(self.agent, "周六早班请假", "E01", model_mode="local")[:2], (SHIFT, "E01"))
+        for message in ("下周六早班请假", "明早或周日请假", "陈曦明早来不了"):
+            with self.subTest(message=message), self.assertRaises(ValueError):
+                parse_leave(self.agent, message, "E01", model_mode="local")
+
+    def test_preview_must_be_reconfirmed_when_candidate_takes_the_slot(self):
+        draft = prepare_leave(self.agent, "周六早班请假", "E02", model_mode="local")
+        self.assertEqual(draft["expected_slots"], [])
+        self.agent.record_leave(SHIFT, "E01")
+        self.agent.reply(self.active_invite()["id"], True)
+        with self.assertRaisesRegex(ValueError, "班表已变化"):
+            confirm_leave(self.agent, draft)
+        self.assertEqual(self.agent.board(SHIFT)["current"]["cost_cents"], 31200)
+        refreshed = prepare_leave(self.agent, "周六早班请假", "E02", model_mode="local")
+        confirm_leave(self.agent, refreshed)
+        confirm_leave(self.agent, refreshed)
+        self.assertEqual(len(self.agent.board(SHIFT)["cases"]), 2)
+        self.assertEqual(self.active_invite()["employee_id"], "E03")
+
+    def test_selected_emergency_plan_is_persisted_and_leaves_gap(self):
+        self.agent.record_leave(SHIFT, "E01")
+        self.agent.reply(self.active_invite()["id"], False)
+        self.agent.reply(self.active_invite()["id"], False)
+        case = self.latest_case()
+        self.assertEqual(case["contingency"]["options"], ["borrow", "reduced"])
+        self.agent.decide(case["id"], True, "reduced")
+        self.agent = Scheduler(self.database)
+        self.assertEqual(self.latest_case()["approved_plan"], "reduced")
+        self.assertEqual(self.agent.board(SHIFT)["current"]["staff_minutes"], 480)
+
     def test_model_output_is_matched_against_local_data(self):
         result = {"employee_name": "陈曦", "start": "2026-11-28T08:00", "end": "2026-11-28T12:00"}
         payload = {"choices": [{"message": {"content": json.dumps(result)}}]}
@@ -102,6 +135,14 @@ class DemoTests(unittest.TestCase):
             "intake.urlopen", return_value=io.BytesIO(json.dumps(payload).encode())
         ):
             self.assertEqual(parse_leave(self.agent, "陈曦来不了")[:2], (SHIFT, "E03"))
+        self.assertEqual(self.agent.board(SHIFT)["cases"], [])
+
+    def test_model_check_requires_provider_success_without_local_fallback(self):
+        env = {"SLAI_MODEL_URL": "https://example.invalid/chat/completions", "SLAI_MODEL_NAME": "demo"}
+        with patch.dict(os.environ, env), patch("intake.urlopen", side_effect=OSError) as provider:
+            with self.assertRaisesRegex(ValueError, "模型未能解析"):
+                check_model(self.agent)
+        provider.assert_called_once()
         self.assertEqual(self.agent.board(SHIFT)["cases"], [])
 
 

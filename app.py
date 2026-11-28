@@ -1,20 +1,14 @@
 import json
-import os
 import re
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from uuid import uuid4
 
 import streamlit as st
 
-from intake import parse_leave
-from scheduler import ROLES, ROOT, Scheduler
+from intake import confirm_leave, prepare_leave
+from scheduler import APPROVAL_PLANS, ROLES, STATUSES, Scheduler, demo_database
 
 
-STATUSES = {
-    "waiting": "待员工回复", "manager": "待店长审批", "approved": "借调已批，待协调",
-    "denied": "借调驳回，待处置", "filled": "已补班",
-}
 INVITATIONS = {"pending": "等待回复", "accepted": "已同意", "declined": "已拒绝", "invalid": "已失效"}
 
 
@@ -72,23 +66,30 @@ def show_intake(agent, shift):
                 finish_action(agent.record_leave(shift["id"], employee, note))
         return
 
-    text = st.text_area("员工消息", value="林岚发烧，明早 8 点到 12 点来不了", max_chars=500, height=94)
+    selected = st.selectbox(
+        "请假员工（选填）", [None, *agent.employees],
+        format_func=lambda key: agent.employees[key]["name"] if key else "从消息识别",
+    )
+    text = st.text_area("员工消息", value="林岚发烧，明早来不了", max_chars=500, height=94)
     if st.button("识别请假信息", key="parse_leave"):
         st.session_state.pop("leave_draft", None)
         try:
             with st.spinner("正在识别"):
-                parsed_shift, employee, summary = parse_leave(agent, text)
-            st.session_state["leave_draft"] = (text, parsed_shift, employee, summary)
+                draft = prepare_leave(agent, text, selected)
+            st.session_state["leave_draft"] = (selected, draft)
         except ValueError as exc:
             st.warning(str(exc))
     draft = st.session_state.get("leave_draft")
-    if draft and draft[0] == text:
-        _, parsed_shift, employee, summary = draft
-        st.info(f"{agent.employees[employee]['name']} · {window(agent.shifts[parsed_shift])}")
-        st.caption(summary)
+    if draft and draft[0] == selected and draft[1]["message"] == text:
+        _, preview = draft
+        st.info(f"{preview['name']} · {window(preview)}")
+        st.caption(preview["summary"])
         if st.button("确认登记", key="confirm_message", type="primary"):
             st.session_state.pop("leave_draft", None)
-            finish_action(agent.record_leave(parsed_shift, employee, text))
+            try:
+                finish_action(confirm_leave(agent, preview))
+            except ValueError as exc:
+                st.warning(str(exc))
 
 
 def show_ranking(case):
@@ -124,18 +125,27 @@ def show_reply(agent, case, shift):
             if accepted or declined:
                 finish_action(agent.reply(pending["id"], accepted, note))
     if case["status"] in ("manager", "approved", "denied"):
-        st.subheader("跨店借调预案")
-        st.warning(f"需借调 1 名{ROLES[case['role']]}，覆盖 {window(shift)}。")
-        if plan := case["contingency"]:
-            st.caption(f"{plan['action']}{plan['fallback']}")
+        st.subheader("应急预案")
+        st.warning(f"仍缺 1 名{ROLES[case['role']]} · {window(shift)}")
         if case["status"] == "manager":
+            plan_id = st.radio(
+                "选择预案", list(APPROVAL_PLANS),
+                format_func=lambda key: APPROVAL_PLANS[key]["title"], key=f"plan_{case['id']}",
+            )
+            st.caption(APPROVAL_PLANS[plan_id]["action"])
             approve, deny = st.columns(2)
-            if approve.button("批准借调", key=f"approve_{case['id']}", type="primary", width="stretch"):
-                finish_action(agent.decide(case["id"], True))
-            if deny.button("驳回", key=f"deny_{case['id']}", width="stretch"):
+            if approve.button("批准预案", key=f"approve_{case['id']}", type="primary", width="stretch"):
+                finish_action(agent.decide(case["id"], True, plan_id))
+            if deny.button("驳回预案", key=f"deny_{case['id']}", width="stretch"):
                 finish_action(agent.decide(case["id"], False))
+        elif case["approved_plan"]:
+            plan = APPROVAL_PLANS[case["approved_plan"]]
+            st.info(f"已审批 · {plan['title']}")
+            st.caption(plan["action"])
         else:
             st.info(STATUSES[case["status"]])
+        if case["contingency"]:
+            st.caption(case["contingency"]["fallback"])
     if case["invitations"]:
         with st.expander("邀约记录"):
             table([
@@ -197,8 +207,7 @@ def main():
     demo_id = st.query_params.get("demo", "default")
     if not re.fullmatch(r"default|[0-9a-f]{32}", demo_id):
         demo_id = "default"
-    runtime = Path(os.environ.get("SLAI_RUNTIME_DIR", ROOT / ".runtime"))
-    agent = Scheduler(runtime / f"{demo_id}.sqlite3")
+    agent = Scheduler(demo_database(demo_id))
 
     st.title("SLAI-Coffee 排班工作台")
     st.caption(f"模拟门店 · 演示时钟 {agent.rules['demo_now'].replace('T', ' ')}")
@@ -210,7 +219,7 @@ def main():
             st.rerun()
         st.caption("新演示从基础班表开始。之前的班表和日志仍保存在原演示链接。")
         st.markdown("**推荐演示顺序**")
-        st.markdown("1. 登记林岚请假\n2. 模拟周楠拒绝、陈曦同意\n3. 追加陈曦请假并批准借调")
+        st.markdown("1. 登记林岚请假\n2. 模拟周楠拒绝、陈曦同意\n3. 追加陈曦请假并选择应急预案")
 
     if message := st.session_state.pop("action_message", None):
         st.success(message)
